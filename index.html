@@ -638,6 +638,10 @@
               >
                 <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Default)</option>
                 <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                <option value="gemini-3.6-flash">gemini-3.6-flash (stronger, slower)</option>
+                <option value="gemini-3.8-flash">gemini-3.8-flash (slower)</option>
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                <option value="gemini-helium">gemini-helium (newest)</option>
               </select>
             </div>
           </div>
@@ -1541,7 +1545,7 @@
 
     const THEME_ORDER = ["monstera", "clean", "contrast", "sakura", "espresso", "danube"];
     const STORAGE_THEME_KEY = "bfa_arena_theme_v1";
-    const APP_BUILD = "2026-12-30-b22";
+    const APP_BUILD = "2026-12-30-b24";
     let buildWarned = false;
     const STORAGE_TEXT_SIZE_KEY = "bfa_text_size_v1";
     const TEXT_SIZE_LEVELS = [
@@ -3048,6 +3052,21 @@
     /*************************************************************************
      * 9. LOCAL STORAGE & MOBILE MULTI-TYPE JSON IMPORTER
      *************************************************************************/
+    const GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-helium"];
+
+    // "temperature" is deprecated: newer models ignore it, and Google says later ones will reject it.
+    function geminiConfig(model, temperature) {
+      const config = { responseMimeType: "application/json" };
+      if (model === "gemini-3.1-flash-lite") config.temperature = temperature;
+      return config;
+    }
+
+    // Larger models can split a reply into several parts: join them all, leaving out any "thought" parts.
+    function geminiReplyText(data) {
+      const parts = data?.candidates?.[0]?.content?.parts;
+      return Array.isArray(parts) ? parts.filter((p) => p && !p.thought).map((p) => p.text || "").join("") : "";
+    }
+
     function loadPersistedData() {
       try {
         const savedTheme = localStorage.getItem(STORAGE_THEME_KEY);
@@ -3075,7 +3094,7 @@
           if (gPrefs.storageMode === "local" || gPrefs.storageMode === "session") {
             state.geminiStorageMode = gPrefs.storageMode;
           }
-          if (gPrefs.model === "gemini-3.1-flash-lite" || gPrefs.model === "gemini-3.5-flash-lite") {
+          if (GEMINI_MODELS.includes(gPrefs.model)) {
             state.geminiModel = gPrefs.model;
           }
         }
@@ -3706,10 +3725,7 @@ ${typeRules.schemaBlock}`;
         },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.9,
-            responseMimeType: "application/json"
-          }
+          generationConfig: geminiConfig(model, 0.9)
         })
       });
 
@@ -3719,14 +3735,7 @@ ${typeRules.schemaBlock}`;
       }
 
       const data = await response.json();
-      const rawText =
-        data &&
-        data.candidates &&
-        data.candidates[0] &&
-        data.candidates[0].content &&
-        data.candidates[0].content.parts &&
-        data.candidates[0].content.parts[0] &&
-        data.candidates[0].content.parts[0].text;
+      const rawText = geminiReplyText(data);
 
       if (!rawText) {
         throw new Error("Empty response from Gemini API.");
@@ -4896,7 +4905,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.9, responseMimeType: "application/json" }
+          generationConfig: geminiConfig(model, 0.9)
         })
       });
 
@@ -4905,10 +4914,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         throw new Error(`Gemini API HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`);
       }
       const data = await response.json();
-      const rawText =
-        data && data.candidates && data.candidates[0] && data.candidates[0].content &&
-        data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
-        data.candidates[0].content.parts[0].text;
+      const rawText = geminiReplyText(data);
       if (!rawText) throw new Error("Empty response from Gemini API.");
 
       const cleaned = String(rawText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
@@ -5657,7 +5663,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: { temperature, responseMimeType: "application/json" }
+          generationConfig: geminiConfig(model, temperature)
         })
       });
       if (!response.ok) {
@@ -5665,10 +5671,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         throw new Error(`Gemini API HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`);
       }
       const data = await response.json();
-      const rawText =
-        data && data.candidates && data.candidates[0] && data.candidates[0].content &&
-        data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
-        data.candidates[0].content.parts[0].text;
+      const rawText = geminiReplyText(data);
       if (!rawText) throw new Error("Empty response from Gemini API.");
       const cleaned = String(rawText).replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
       const parsed = JSON.parse(cleaned);
