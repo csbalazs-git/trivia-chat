@@ -1545,7 +1545,7 @@
 
     const THEME_ORDER = ["monstera", "clean", "contrast", "sakura", "espresso", "danube"];
     const STORAGE_THEME_KEY = "bfa_arena_theme_v1";
-    const APP_BUILD = "2026-12-30-b24";
+    const APP_BUILD = "2026-12-30-b25";
     let buildWarned = false;
     const STORAGE_TEXT_SIZE_KEY = "bfa_text_size_v1";
     const TEXT_SIZE_LEVELS = [
@@ -3058,6 +3058,8 @@
     function geminiConfig(model, temperature) {
       const config = { responseMimeType: "application/json" };
       if (model === "gemini-3.1-flash-lite") config.temperature = temperature;
+      // Larger models think hard by default (Helium: HIGH), which can outlast the phone's patience.
+      if (!model.includes("flash-lite")) config.thinkingConfig = { thinkingLevel: "low" };
       return config;
     }
 
