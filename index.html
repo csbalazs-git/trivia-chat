@@ -315,6 +315,37 @@
     ::-webkit-scrollbar { width: 5px; height: 5px; }
     ::-webkit-scrollbar-track { background: rgba(0, 0, 0, 0.25); }
     ::-webkit-scrollbar-thumb { background: var(--border-main); border-radius: 999px; }
+
+    /* While a question is open the game takes the whole phone screen. */
+    body.in-q { min-height: 100vh; min-height: 100dvh; padding-bottom: 0; }
+    body.in-q #appShell { min-height: 100vh; min-height: 100dvh; padding: 6px 10px calc(8px + env(safe-area-inset-bottom)); }
+    body.in-q #appShell > header, body.in-q #appShell > footer { display: none; }
+    body.in-q #mainView { padding: 0; justify-content: flex-start; }
+    .q-screen { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+    .q-answers { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+    .q-row { flex: 1 0 auto; min-height: 54px; }
+    .q-key { min-height: 46px; touch-action: manipulation; }
+    /* Ordering lists can have 6 long items: tighten them so Lock In stays on screen. */
+    .q-order { gap: 6px; }
+    .q-order .q-row { min-height: 44px; padding-top: 2px; padding-bottom: 2px; }
+    @media (max-height: 700px) {
+      .q-screen:has(.q-order) { gap: 6px; }
+      .q-screen:has(.q-order) .q-meta { display: none; }
+      .q-screen:has(.q-order) h2 { font-size: 0.875rem; }
+      .q-order .q-row { font-size: 0.8125rem; }
+      .q-order .q-row span { font-size: inherit; line-height: 1.2; }
+      .q-order .q-num { width: 1.75rem; height: 1.75rem; }
+      .q-order .q-actions > * { padding-top: 0.75rem; padding-bottom: 0.75rem; }
+      .q-order .q-hint { display: none; }
+    }
+    .q-pic { min-height: 150px; }
+    @media (max-height: 600px) {
+      .q-pic { min-height: 90px; }
+      .q-pic img { max-height: 18vh; }
+      .q-screen:has(.q-order) .q-card { padding-top: 6px; padding-bottom: 6px; }
+      .q-order, .q-screen:has(.q-order) { gap: 4px; }
+      .q-order .q-row { min-height: 40px; }
+    }
   </style>
 </head>
 <body class="min-h-screen antialiased overflow-x-hidden relative">
@@ -332,7 +363,7 @@
   </div>
 
   <!-- App Container -->
-  <div class="relative z-10 min-h-screen flex flex-col justify-between max-w-xl mx-auto px-3.5 py-3 sm:py-5">
+  <div id="appShell" class="relative z-10 min-h-screen flex flex-col justify-between max-w-xl mx-auto px-3.5 py-3 sm:py-5">
     <!-- Top Compact Header -->
     <header class="flex flex-wrap items-center justify-between gap-x-2 gap-y-2 pb-3 border-b th-border">
       <button
@@ -411,6 +442,15 @@
       <span>1,000 Base + 500 Speed Pts · <span id="buildLabel"></span></span>
     </footer>
   </div>
+
+  <!-- Question screen menu (⋯) and reaction picker (😀) -->
+  <div id="qMenu" class="hidden fixed top-12 right-2 z-40 w-56 p-2 rounded-2xl th-card border shadow-2xl space-y-1.5">
+    <div id="qMenuRoom" class="px-2 py-1 text-[11px] font-bold th-text-muted"></div>
+    <button type="button" data-action="toggle-theme-popover" class="w-full px-3 py-2.5 rounded-xl th-inset border th-border text-xs font-extrabold th-text-main text-left cursor-pointer">🎨 Theme &amp; text size</button>
+    <button type="button" data-action="toggle-sound" class="w-full px-3 py-2.5 rounded-xl th-inset border th-border text-xs font-extrabold th-text-main text-left cursor-pointer"><span id="qMenuSound">🔊 Sound on</span></button>
+    <button type="button" data-action="confirm-home" class="w-full px-3 py-2.5 rounded-xl th-inset border th-border text-xs font-extrabold th-text-main text-left cursor-pointer">🚪 Exit game</button>
+  </div>
+  <div id="qReactPop" class="hidden fixed right-2 z-40 p-2 rounded-2xl th-card border shadow-2xl flex gap-1.5" style="bottom: calc(60px + env(safe-area-inset-bottom));"></div>
 
   <!-- New chat messages float here; taps pass straight through -->
   <div id="chatBubbles" class="fixed left-0 right-0 top-16 z-30 pointer-events-none flex flex-col items-center gap-1 px-4" aria-hidden="true"></div>
@@ -1545,7 +1585,7 @@
 
     const THEME_ORDER = ["monstera", "clean", "contrast", "sakura", "espresso", "danube"];
     const STORAGE_THEME_KEY = "bfa_arena_theme_v1";
-    const APP_BUILD = "2026-12-30-b26";
+    const APP_BUILD = "2026-12-30-b27";
     let buildWarned = false;
     const STORAGE_TEXT_SIZE_KEY = "bfa_text_size_v1";
     const TEXT_SIZE_LEVELS = [
@@ -2335,7 +2375,7 @@
         mySelectedOption: null,
         draftNumberVal: "",
         draftOrderingList: [],
-        selectedOrderSwapIdx: null,
+        tapOrder: [],
 
         revealInfo: null,
         revealDuration: DEFAULT_REVEAL_SECONDS,
@@ -2941,6 +2981,8 @@
       state.soundOn = !state.soundOn;
       const iconEl = document.getElementById("soundIcon");
       if (iconEl) iconEl.textContent = state.soundOn ? "🔊" : "🔇";
+      const menuSound = document.getElementById("qMenuSound");
+      if (menuSound) menuSound.textContent = state.soundOn ? "🔊 Sound on" : "🔇 Sound off";
       if (state.soundOn) playTone(660, 0.07);
     }
 
@@ -6208,8 +6250,12 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       const dock = byId("chatDock");
       if (!dock) return;
       const open = chatAvailable();
-      const asking = state.game.phase === "question";
-      dock.classList.toggle("hidden", !open);
+      const asking = state.mode !== "setup" && state.game.phase === "question";
+      // During a question the reactions sit behind the 😀 button so the answers get the whole screen.
+      dock.classList.toggle("hidden", !open || asking);
+      const reactBtn = byId("qReactBtn");
+      if (reactBtn) reactBtn.classList.toggle("invisible", !open);
+      if (!asking || !open) byId("qReactPop").classList.add("hidden");
       // Sticks to the bottom between questions; during a question it sits below the answers and never covers them.
       // The host's "Next Question" button is at the bottom of the reveal screen, so don't cover it there.
       const pinned = open && !asking && !(state.mode === "host" && state.game.phase === "reveal");
@@ -6221,6 +6267,12 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       if (!row.children.length) {
         row.innerHTML = CHAT_REACTIONS.map(
           (r) => `<button type="button" data-action="react" data-reaction="${r}" class="py-1.5 rounded-xl th-inset border th-border text-lg active:scale-90 transition cursor-pointer" aria-label="React ${r}">${r}</button>`
+        ).join("");
+      }
+      const pop = byId("qReactPop");
+      if (!pop.children.length) {
+        pop.innerHTML = CHAT_REACTIONS.map(
+          (r) => `<button type="button" data-action="react" data-reaction="${r}" class="w-12 h-12 rounded-xl th-inset border th-border text-xl active:scale-90 cursor-pointer" aria-label="React ${r}">${r}</button>`
         ).join("");
       }
     }
@@ -6308,7 +6360,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         mySelectedOption: null,
         draftNumberVal: "",
         draftOrderingList: [],
-        selectedOrderSwapIdx: null,
+        tapOrder: [],
         revealInfo: null,
         revealDuration: state.revealDuration,
         revealCountdown: state.revealDuration,
@@ -6542,7 +6594,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         g.draftNumberVal = "";
       } else if (g.qType === "ordering") {
         g.draftOrderingList = [...(g.orderingItems || [])];
-        g.selectedOrderSwapIdx = null;
+        g.tapOrder = [];
       }
     }
 
@@ -7076,32 +7128,33 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       dispatchFinalSubmission({ type: "multiple_choice", optionIndex }, label);
     }
 
-    function handleNumberDraftInput(rawVal) {
-      state.game.draftNumberVal = rawVal;
-    }
+    const NUMBER_MAX_DIGITS = 10;
 
-    function nudgeNumberDraft(delta) {
+    // Built-in number pad: the phone keyboard never opens, so it cannot cover the Lock In button.
+    function pressNumberKey(key) {
       if (state.game.hasLockedAnswer) return;
-      const current = Number(state.game.draftNumberVal);
-      const base =
-        Number.isFinite(current) && state.game.draftNumberVal !== ""
-          ? current
-          : 0;
-      const next = base + delta;
-      state.game.draftNumberVal = String(next);
+      let val = String(state.game.draftNumberVal || "");
+      if (key === "back") val = val.slice(0, -1);
+      else if (key === "sign") val = val.startsWith("-") ? val.slice(1) : "-" + val;
+      else if (key === ".") {
+        if (!val.includes(".")) val = (val === "" || val === "-" ? val + "0" : val) + ".";
+      } else if (/^[0-9]$/.test(key)) {
+        if (val.replace(/[^0-9]/g, "").length >= NUMBER_MAX_DIGITS) return;
+        val = val === "0" ? key : val === "-0" ? "-" + key : val + key;
+      }
+      state.game.draftNumberVal = val;
       playTone(620, 0.04, "sine", 0.03);
-      const inp = document.getElementById("numberGuessInput");
-      if (inp) inp.value = String(next);
+      // Only the readout changes, so keys are never rebuilt under a fast thumb.
+      const out = document.getElementById("numberGuessDisplay");
+      if (out) out.textContent = val || "?";
     }
 
     function submitNumberGuessAnswer() {
       if (state.game.hasLockedAnswer) return;
-      const inp = document.getElementById("numberGuessInput");
-      const raw = inp ? inp.value : state.game.draftNumberVal;
+      const raw = String(state.game.draftNumberVal || "");
       const num = Number(raw);
       if (raw === "" || !Number.isFinite(num)) {
         showToast("Please type a number first!");
-        if (inp) inp.focus();
         return;
       }
       const unitSuffix =
@@ -7109,41 +7162,32 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       dispatchFinalSubmission({ type: "number_guess", value: num }, `${num}${unitSuffix}`);
     }
 
-    function moveOrderItem(index, direction) {
+    // Ordering: tap the items first to last. Tapping a numbered item again takes its number away.
+    function handleTapOrderItem(index) {
       if (state.game.hasLockedAnswer) return;
-      const list = state.game.draftOrderingList;
-      const targetIndex = index + direction;
-      if (targetIndex < 0 || targetIndex >= list.length) return;
-      [list[index], list[targetIndex]] = [list[targetIndex], list[index]];
-      state.game.selectedOrderSwapIdx = null;
-      playTone(650, 0.05, "triangle", 0.04);
+      const picks = state.game.tapOrder;
+      const at = picks.indexOf(index);
+      if (at >= 0) picks.splice(at, 1);
+      else picks.push(index);
+      playTone(at >= 0 ? 520 : 600 + picks.length * 40, 0.05, "triangle", 0.04);
       render();
     }
 
-    function handleTapOrderCard(index) {
-      if (state.game.hasLockedAnswer) return;
-      const prev = state.game.selectedOrderSwapIdx;
-      if (prev === null || prev === undefined) {
-        state.game.selectedOrderSwapIdx = index;
-        playTone(580, 0.04, "sine", 0.03);
-        render();
-        return;
-      }
-      if (prev === index) {
-        state.game.selectedOrderSwapIdx = null;
-        render();
-        return;
-      }
-      const list = state.game.draftOrderingList;
-      [list[prev], list[index]] = [list[index], list[prev]];
-      state.game.selectedOrderSwapIdx = null;
-      playTone(680, 0.06, "triangle", 0.04);
+    function undoOrderTap() {
+      if (state.game.hasLockedAnswer || !state.game.tapOrder.length) return;
+      state.game.tapOrder.pop();
+      playTone(520, 0.05, "triangle", 0.04);
       render();
     }
 
     function submitOrderingAnswer() {
       if (state.game.hasLockedAnswer) return;
-      const finalOrder = [...state.game.draftOrderingList];
+      const list = state.game.draftOrderingList;
+      if (state.game.tapOrder.length !== list.length) {
+        showToast("Tap every item first!");
+        return;
+      }
+      const finalOrder = state.game.tapOrder.map((i) => list[i]);
       dispatchFinalSubmission(
         { type: "ordering", order: finalOrder },
         `#1 ${finalOrder[0]} → #${finalOrder.length} ${finalOrder[finalOrder.length - 1]}`
@@ -8231,23 +8275,26 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       const pct = Math.max(0, Math.min(100, (g.timeLeft / (g.duration || 20)) * 100));
       const players = g.players || [];
       const lockedCount = players.filter((p) => p.locked).length;
+      const lockBtnCls = "rounded-2xl th-btn-primary active:scale-[0.99] font-black text-base shadow-lg cursor-pointer";
 
       let inputArea = "";
 
       if (g.hasLockedAnswer) {
         inputArea = `
-          <div class="p-5 rounded-3xl th-inset border border-emerald-400/50 text-center space-y-2 animate-pop">
-            <div class="text-3xl">🔒</div>
-            <div class="text-sm font-black th-text-accent">Answer Locked In!</div>
-            <div class="text-xs font-bold th-text-main break-words">${escapeHtml(g.myLockedSummary || "")}</div>
-            <div class="text-[11px] th-text-muted pt-1">
-              Waiting for everyone else (${lockedCount}/${players.length} locked)...
+          <div class="q-answers justify-center">
+            <div class="p-5 rounded-3xl th-inset border border-emerald-400/50 text-center space-y-2 animate-pop">
+              <div class="text-3xl">🔒</div>
+              <div class="text-sm font-black th-text-accent">Answer Locked In!</div>
+              <div class="text-xs font-bold th-text-main break-words">${escapeHtml(g.myLockedSummary || "")}</div>
+              <div class="text-[11px] th-text-muted pt-1">
+                Waiting for everyone else (${lockedCount}/${players.length} locked)...
+              </div>
             </div>
           </div>
         `;
       } else if (isChoiceType(g.qType)) {
         inputArea = `
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div class="q-answers">
             ${(g.options || [])
               .map((opt, idx) => {
                 const th = OPTION_THEMES[idx % OPTION_THEMES.length];
@@ -8256,12 +8303,12 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
                     type="button"
                     data-action="pick-mc"
                     data-index="${idx}"
-                    class="w-full p-3.5 rounded-2xl border-2 ${th.bg} active:scale-[0.98] transition text-left flex items-center gap-3 shadow-md cursor-pointer"
+                    class="q-row w-full px-3.5 py-2 rounded-2xl border-2 ${th.bg} active:scale-[0.98] transition text-left flex items-center gap-3 shadow-md cursor-pointer"
                   >
-                    <span class="w-8 h-8 rounded-xl ${th.badge} font-black text-xs flex items-center justify-center shrink-0">
+                    <span class="w-9 h-9 rounded-xl ${th.badge} font-black text-sm flex items-center justify-center shrink-0">
                       ${th.shape}
                     </span>
-                    <span class="font-extrabold text-xs sm:text-sm leading-snug break-words">${escapeHtml(opt)}</span>
+                    <span class="font-extrabold text-sm sm:text-base leading-snug break-words min-w-0">${escapeHtml(opt)}</span>
                   </button>
                 `;
               })
@@ -8270,152 +8317,95 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         `;
       } else if (g.qType === "number_guess") {
         const unitLabel = g.numberSpec && g.numberSpec.unit ? g.numberSpec.unit : "";
+        const keyCls = "q-key rounded-2xl th-inset border th-border font-black text-2xl th-text-main active:scale-95 cursor-pointer";
         inputArea = `
-          <div class="space-y-3">
+          <div class="q-answers">
             <div class="flex items-stretch gap-2">
-              <button
-                type="button"
-                data-action="nudge-number"
-                data-delta="-1"
-                class="px-3.5 py-3 rounded-2xl th-inset border th-border font-black text-base th-text-main active:scale-95 cursor-pointer"
-              >
-                −1
-              </button>
-              <div class="relative flex-1 min-w-0">
-                <input
-                  id="numberGuessInput"
-                  type="number"
-                  inputmode="decimal"
-                  value="${escapeHtml(g.draftNumberVal)}"
-                  placeholder="Your guess"
-                  class="w-full ${unitLabel ? "pl-4 pr-12" : "px-4"} py-3 rounded-2xl th-inset border-2 border-emerald-400/50 focus:border-amber-400 focus:outline-none text-center text-lg font-black th-text-gold tabular-nums"
-                />
-                ${
-                  unitLabel
-                    ? `<span class="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-extrabold th-text-muted pointer-events-none">${escapeHtml(unitLabel)}</span>`
-                    : ""
-                }
+              <button type="button" data-action="number-key" data-key="sign" class="w-14 rounded-2xl th-inset border th-border font-black text-lg th-text-muted cursor-pointer" aria-label="Plus or minus">±</button>
+              <div class="flex-1 min-w-0 py-2 px-3 rounded-2xl th-inset border-2 border-emerald-400/50 text-center">
+                <span id="numberGuessDisplay" class="text-3xl font-black th-text-gold tabular-nums break-all">${escapeHtml(g.draftNumberVal || "?")}</span>
+                ${unitLabel ? `<span class="ml-1.5 text-xs font-extrabold th-text-muted">${escapeHtml(unitLabel)}</span>` : ""}
               </div>
-              <button
-                type="button"
-                data-action="nudge-number"
-                data-delta="1"
-                class="px-3.5 py-3 rounded-2xl th-inset border th-border font-black text-base th-text-main active:scale-95 cursor-pointer"
-              >
-                +1
-              </button>
             </div>
-            <button
-              type="button"
-              data-action="submit-number"
-              class="w-full py-3.5 px-4 rounded-2xl th-btn-primary active:scale-[0.99] font-black text-sm shadow-lg cursor-pointer"
-            >
-              Lock In Guess →
-            </button>
+            <div class="flex-1 grid grid-cols-3 auto-rows-fr gap-2">
+              ${["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "back"]
+                .map(
+                  (k) =>
+                    `<button type="button" data-action="number-key" data-key="${k}" class="${keyCls}" ${k === "back" ? 'aria-label="Delete"' : ""}>${k === "back" ? "⌫" : k}</button>`
+                )
+                .join("")}
+            </div>
+            <button type="button" data-action="submit-number" class="w-full py-4 ${lockBtnCls}">Lock In Guess →</button>
           </div>
         `;
       } else if (g.qType === "ordering") {
         const list = g.draftOrderingList || [];
+        const picks = g.tapOrder || [];
+        const done = list.length > 0 && picks.length === list.length;
         inputArea = `
-          <div class="space-y-2.5">
-            <p class="text-[11px] th-text-muted text-center font-semibold">
-              Tap two items to swap, or use ▲ / ▼ buttons.
-            </p>
-            <div class="space-y-2">
-              ${list
-                .map((item, idx) => {
-                  const selected = g.selectedOrderSwapIdx === idx;
-                  return `
-                    <div
-                      data-action="tap-order-card"
-                      data-index="${idx}"
-                      class="p-2.5 rounded-2xl border transition cursor-pointer flex items-center justify-between gap-2 ${
-                        selected
-                          ? "th-card border-amber-400 ring-2 ring-amber-400"
-                          : "th-inset th-border"
-                      }"
-                    >
-                      <div class="flex items-center gap-2.5 min-w-0">
-                        <span class="w-7 h-7 rounded-xl th-pill-gold border font-black text-xs flex items-center justify-center shrink-0">
-                          ${idx + 1}
-                        </span>
-                        <span class="text-xs sm:text-sm font-bold th-text-main leading-snug break-words">${escapeHtml(item)}</span>
-                      </div>
-                      <div class="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          data-action="move-order"
-                          data-index="${idx}"
-                          data-dir="-1"
-                          ${idx === 0 ? "disabled" : ""}
-                          class="w-8 h-8 rounded-xl th-card border th-border text-xs font-black th-text-main disabled:opacity-30 cursor-pointer"
-                        >
-                          ▲
-                        </button>
-                        <button
-                          type="button"
-                          data-action="move-order"
-                          data-index="${idx}"
-                          data-dir="1"
-                          ${idx === list.length - 1 ? "disabled" : ""}
-                          class="w-8 h-8 rounded-xl th-card border th-border text-xs font-black th-text-main disabled:opacity-30 cursor-pointer"
-                        >
-                          ▼
-                        </button>
-                      </div>
-                    </div>
-                  `;
-                })
-                .join("")}
+          <div class="q-answers q-order">
+            <p class="q-hint text-xs th-text-muted text-center font-bold">Tap in order: 1st (top), 2nd, 3rd…</p>
+            ${list
+              .map((item, idx) => {
+                const n = picks.indexOf(idx) + 1;
+                return `
+                  <button
+                    type="button"
+                    data-action="tap-order-item"
+                    data-index="${idx}"
+                    class="q-row w-full px-3 py-1.5 rounded-2xl border-2 text-left flex items-center gap-3 cursor-pointer ${n ? "th-card border-amber-400" : "th-inset th-border"}"
+                  >
+                    <span class="q-num w-9 h-9 rounded-full border-2 border-amber-400 font-black text-sm flex items-center justify-center shrink-0 ${n ? "bg-amber-400 text-emerald-950" : ""}">${n || ""}</span>
+                    <span class="text-sm font-bold th-text-main leading-snug break-words min-w-0">${escapeHtml(item)}</span>
+                  </button>
+                `;
+              })
+              .join("")}
+            <div class="q-actions flex gap-2">
+              <button type="button" data-action="undo-order" ${picks.length ? "" : "disabled"} class="px-5 py-4 rounded-2xl th-inset border th-border font-black text-sm th-text-main disabled:opacity-40 cursor-pointer">Undo</button>
+              ${
+                done
+                  ? `<button type="button" data-action="submit-ordering" class="flex-1 py-4 ${lockBtnCls}">Lock In Order →</button>`
+                  : `<div class="flex-1 py-4 rounded-2xl th-inset border th-border text-center text-sm font-bold th-text-muted">${picks.length ? `${list.length - picks.length} left to tap` : "Tap 1st, 2nd, 3rd…"}</div>`
+              }
             </div>
-            <button
-              type="button"
-              data-action="submit-ordering"
-              class="w-full py-3.5 px-4 rounded-2xl th-btn-primary active:scale-[0.99] font-black text-sm shadow-lg cursor-pointer"
-            >
-              Lock In Order →
-            </button>
           </div>
         `;
       }
 
+      // The entrance animation only plays when the screen really changes, not on every tap.
+      const pop = lastRenderKey === getRenderKey() ? "" : "animate-pop";
+
       return `
-        <div class="animate-pop space-y-4">
-          <div class="rounded-3xl th-card border p-4 sm:p-5 shadow-xl space-y-3">
-            <div class="flex items-center justify-between gap-2 text-xs">
-              <div class="flex items-center gap-1.5 min-w-0">
-                <span class="px-2 py-0.5 rounded-lg text-[10px] font-extrabold border ${meta.badgeClass} shrink-0">
-                  ${meta.icon} ${meta.label}
-                </span>
-                <span class="text-[11px] font-bold th-text-gold truncate">${escapeHtml(g.category || "")}</span>
-              </div>
-              <span class="font-black tabular-nums th-text-muted shrink-0">
-                Q${g.qIndex + 1}/${g.totalQuestions}
-              </span>
+        <div class="q-screen ${pop}">
+          <div class="flex items-center gap-2.5 h-10 shrink-0">
+            <span class="text-xs font-black tabular-nums th-text-muted">Q${g.qIndex + 1}/${g.totalQuestions}</span>
+            <div class="flex-1 h-2.5 rounded-full th-inset overflow-hidden border th-border">
+              <div id="liveTimerBar" class="h-full bg-emerald-400 transition-all duration-300" style="width:${pct}%;"></div>
             </div>
+            <span id="liveTimerText" class="text-sm font-black tabular-nums th-text-main w-9 text-right">${g.timeLeft}s</span>
+            <button type="button" data-action="toggle-q-menu" class="w-10 h-9 rounded-xl th-card border th-border font-black th-text-main cursor-pointer" aria-label="Menu">⋯</button>
+          </div>
 
-            <div class="flex items-center gap-2.5">
-              <div class="flex-1 h-2.5 rounded-full th-inset overflow-hidden border th-border">
-                <div id="liveTimerBar" class="h-full bg-emerald-400 transition-all duration-300" style="width:${pct}%;"></div>
-              </div>
-              <span id="liveTimerText" class="text-xs sm:text-sm font-black tabular-nums th-text-main w-9 text-right">
-                ${g.timeLeft}s
-              </span>
+          <div class="q-card shrink-0 rounded-3xl th-card border px-3.5 py-3 shadow-xl space-y-2">
+            <div class="q-meta flex items-center gap-1.5 min-w-0">
+              <span class="px-2 py-0.5 rounded-lg text-[10px] font-extrabold border ${meta.badgeClass} shrink-0">${meta.icon} ${meta.label}</span>
+              <span class="text-[11px] font-bold th-text-gold truncate">${escapeHtml(g.category || "")}</span>
             </div>
-
-            <h2 class="text-base sm:text-lg font-black th-text-main leading-snug pt-1">
+            <h2 class="text-base sm:text-lg font-black th-text-main leading-snug">
               ${escapeHtml(g.questionText || "")}
             </h2>
             ${g.audio ? (g.audio.url ? renderAudioPanel() : renderHostSpeakerNote()) : ""}
             ${g.image ? renderQuestionImage(g.image.url) : ""}
           </div>
 
-          <div class="rounded-3xl th-card-grad border p-4 sm:p-5 shadow-xl">
-            ${inputArea}
-          </div>
+          ${inputArea}
 
-          <div id="playerLockChips" class="flex flex-wrap items-center justify-center gap-2">
-            ${renderPlayerLockChipsInner(players)}
+          <div class="flex items-center gap-2 shrink-0">
+            <div id="playerLockChips" class="flex-1 flex flex-wrap items-center gap-1.5 min-w-0">
+              ${renderPlayerLockChipsInner(players)}
+            </div>
+            <button type="button" id="qReactBtn" data-action="toggle-q-react" class="w-12 h-11 shrink-0 rounded-2xl th-card border th-border text-xl cursor-pointer" aria-label="Reactions">😀</button>
           </div>
         </div>
       `;
@@ -8531,12 +8521,12 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
      *************************************************************************/
     function renderQuestionImage(url) {
       return `
-        <div class="relative w-full rounded-2xl overflow-hidden th-inset border th-border flex items-center justify-center" style="min-height:150px;">
+        <div class="relative w-full rounded-2xl overflow-hidden th-inset border th-border q-pic flex items-center justify-center">
           <div class="absolute inset-0 flex flex-col items-center justify-center gap-2 px-3 text-center">
             <span data-img-status class="text-xs font-bold th-text-muted">🖼️ Loading picture…</span>
             <button type="button" data-action="retry-image" data-img-retry class="hidden px-3 py-1.5 rounded-xl th-card border th-border text-xs font-extrabold th-text-main cursor-pointer">↻ Retry</button>
           </div>
-          <img data-quiz-img src="${escapeHtml(url)}" alt="" decoding="async" draggable="false" referrerpolicy="no-referrer" class="relative block w-full max-h-[46vh] object-contain" />
+          <img data-quiz-img src="${escapeHtml(url)}" alt="" decoding="async" draggable="false" referrerpolicy="no-referrer" class="relative block w-full max-h-[30vh] object-contain" />
         </div>
       `;
     }
@@ -8591,9 +8581,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
     function shouldPatchInsteadOfRender() {
       if (state.mode === "setup" || state.game.phase !== "question" || state.game.hasLockedAnswer) return false;
       if (!document.getElementById("playerLockChips")) return false;
-      const active = document.activeElement;
-      const numberFocused = !!active && active.id === "numberGuessInput";
-      if (!syncRenderActive && !numberFocused) return false;
+      if (!syncRenderActive) return false;
       return lastRenderKey === getRenderKey();
     }
 
@@ -8610,8 +8598,20 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         updateChatDock();
         return;
       }
+      const asking = state.mode !== "setup" && state.game.phase === "question";
+      const newScreen = lastRenderKey !== getRenderKey();
+      document.body.classList.toggle("in-q", asking);
       renderCore();
       lastRenderKey = getRenderKey();
+      if (!asking || newScreen) {
+        byId("qMenu").classList.add("hidden");
+        byId("qReactPop").classList.add("hidden");
+      }
+      if (asking && newScreen) {
+        window.scrollTo(0, 0);
+        // A leftover lobby notice would cover the timer and the ⋯ button.
+        if (!state.game.hasLockedAnswer) hideToast();
+      }
       updateAudioPanelDom();
       updateChatDock();
     }
@@ -8671,8 +8671,11 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
       document.addEventListener("click", (e) => {
         const target = e.target.closest("[data-action]");
+        const action = target ? target.getAttribute("data-action") : "";
+        // Tapping anywhere else closes the ⋯ menu and the reaction picker.
+        if (action !== "toggle-q-menu") byId("qMenu").classList.add("hidden");
+        if (action !== "toggle-q-react") byId("qReactPop").classList.add("hidden");
         if (!target) return;
-        const action = target.getAttribute("data-action");
 
         switch (action) {
           case "hide-toast":
@@ -8940,26 +8943,25 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             handleTapMultipleChoice(idx);
             break;
           }
-          case "nudge-number": {
-            const delta = Number(target.getAttribute("data-delta"));
-            nudgeNumberDraft(delta);
+          case "number-key":
+            pressNumberKey(target.getAttribute("data-key"));
             break;
-          }
           case "submit-number":
             submitNumberGuessAnswer();
             break;
-          case "move-order": {
-            e.stopPropagation();
-            const idx = Number(target.getAttribute("data-index"));
-            const dir = Number(target.getAttribute("data-dir"));
-            moveOrderItem(idx, dir);
+          case "tap-order-item":
+            handleTapOrderItem(Number(target.getAttribute("data-index")));
             break;
-          }
-          case "tap-order-card": {
-            const idx = Number(target.getAttribute("data-index"));
-            handleTapOrderCard(idx);
+          case "undo-order":
+            undoOrderTap();
             break;
-          }
+          case "toggle-q-menu":
+            byId("qMenuRoom").textContent = byId("connLabel").textContent;
+            byId("qMenu").classList.toggle("hidden");
+            break;
+          case "toggle-q-react":
+            byId("qReactPop").classList.toggle("hidden");
+            break;
           case "submit-ordering":
             submitOrderingAnswer();
             break;
@@ -9018,8 +9020,6 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         const id = e.target && e.target.id;
         if (id === "jsonImportTextarea") {
           parseAndPreviewJson();
-        } else if (id === "numberGuessInput") {
-          handleNumberDraftInput(e.target.value);
         } else if (id === "setupNicknameInput") {
           state.nickname = e.target.value;
         } else if (id === "setupJoinCodeInput") {
@@ -9053,10 +9053,15 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       });
 
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && e.target && e.target.id === "numberGuessInput") {
-          e.preventDefault();
-          submitNumberGuessAnswer();
-        } else if (e.key === "Enter" && e.target && e.target.id === "lobbyDeckRenameInput") {
+        // Number questions also accept a hardware keyboard (laptops, tablets).
+        const typing = e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+        if (!typing && !e.ctrlKey && !e.metaKey && document.getElementById("numberGuessDisplay")) {
+          if (/^[0-9.]$/.test(e.key)) return pressNumberKey(e.key);
+          if (e.key === "-") return pressNumberKey("sign");
+          if (e.key === "Backspace") return pressNumberKey("back");
+          if (e.key === "Enter" && e.target.tagName !== "BUTTON") return submitNumberGuessAnswer();
+        }
+        if (e.key === "Enter" && e.target && e.target.id === "lobbyDeckRenameInput") {
           e.preventDefault();
           renameActiveDeck(e.target.value);
         }
