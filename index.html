@@ -906,6 +906,14 @@
             class="w-full px-3.5 py-3 rounded-2xl th-inset border-2 border-emerald-400/40 focus:border-amber-400 focus:outline-none text-sm font-semibold th-text-main leading-relaxed"
           >Mixed decades, all genres, crowd-pleasing hits</textarea>
 
+          <label class="block text-[11px] font-extrabold th-text-muted">How to pick the songs
+            <select id="musicMethodSelect" class="mt-1 w-full px-3 py-2.5 rounded-xl th-inset border th-border text-xs font-bold th-text-main">
+              <option value="gemini">Gemini suggests each song</option>
+              <option value="catalogue">From artists' catalogues (more variety)</option>
+            </select>
+          </label>
+          <input id="musicArtistsInput" type="text" placeholder="Catalogue only, optional: artists, e.g. Omega, Edda Művek" class="hidden w-full px-3.5 py-3 rounded-2xl th-inset border th-border text-sm font-semibold th-text-main" />
+
           <button
             type="button"
             data-action="generate-music-round"
@@ -1585,7 +1593,7 @@
 
     const THEME_ORDER = ["monstera", "clean", "contrast", "sakura", "espresso", "danube"];
     const STORAGE_THEME_KEY = "bfa_arena_theme_v1";
-    const APP_BUILD = "2026-12-30-b27";
+    const APP_BUILD = "2027-01-01-b28";
     let buildWarned = false;
     const STORAGE_TEXT_SIZE_KEY = "bfa_text_size_v1";
     const TEXT_SIZE_LEVELS = [
@@ -2480,7 +2488,9 @@
       if (!opts || opts.length < 2) return null;
 
       const customTime = Number(item.time);
+      const alt = Array.isArray(item.alt) ? item.alt.map((a) => String(a || "").trim()).filter(Boolean).slice(0, 4) : [];
       return {
+        ...(alt.length ? { alt } : {}),
         type: "image_guess",
         kind,
         category: String(item.category || (kind === "movie" ? "Movies · Scene" : kind === "city" ? "Geography · City" : "Nature · Photo")).trim(),
@@ -3132,7 +3142,7 @@
 
         const rawHistory = localStorage.getItem(STORAGE_SEEN_HISTORY_KEY);
         const parsedHistory = rawHistory ? JSON.parse(rawHistory) : [];
-        state.seenHistory = Array.isArray(parsedHistory) ? parsedHistory.slice(-400) : [];
+        state.seenHistory = Array.isArray(parsedHistory) ? trimSeenHistory(parsedHistory) : [];
 
         const rawGeminiPrefs = localStorage.getItem(STORAGE_GEMINI_PREFS_KEY);
         if (rawGeminiPrefs) {
@@ -3185,10 +3195,10 @@
     }
 
     function savePersistedData() {
+      saveSeenHistory(); // on its own, so a full quiz bank cannot silently stop the history from saving
       try {
         localStorage.setItem(STORAGE_DECKS_KEY, JSON.stringify(state.decks));
         localStorage.setItem(STORAGE_ACTIVE_ID_KEY, state.activeDeck.id);
-        localStorage.setItem(STORAGE_SEEN_HISTORY_KEY, JSON.stringify(state.seenHistory.slice(-400)));
         localStorage.setItem(
           STORAGE_SERIES_TOTALS_KEY,
           JSON.stringify({
@@ -3401,6 +3411,7 @@
         normText: normalizeQuestionTextKey(dedupeText),
         answerFp: getQuestionAnswerFingerprint(q),
         tokens: Array.from(extractContentTokens(dedupeText)),
+        ...(Array.isArray(q.alt) && q.alt.length ? { alt: q.alt } : {}),
         label:
           q.type === "song_guess"
             ? `🎵 ${q.title} — ${q.artist}`
@@ -3410,22 +3421,131 @@
       };
     }
 
-    function recordQuestionsInSeenHistory(questions) {
+    // Songs and pictures have their own room, so a lot of normal questions cannot push them out.
+    const HISTORY_CAPS = { text: 3000, song: 1500, img: 1500 };
+    const HISTORY_BACKFILL_KEY = "bfa_history_backfill_v1";
+
+    function historyGroup(entry) {
+      const fp = String(entry.answerFp || "");
+      return fp.startsWith("song:") ? "song" : fp.startsWith("img:") ? "img" : "text";
+    }
+
+    // Keeps the newest entries of each group, in their original order.
+    function trimSeenHistory(list) {
+      const count = { text: 0, song: 0, img: 0 };
+      const kept = [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const entry = list[i];
+        if (!entry) continue;
+        const group = historyGroup(entry);
+        if (count[group] >= HISTORY_CAPS[group]) continue;
+        count[group]++;
+        kept.push(entry);
+      }
+      return kept.reverse();
+    }
+
+    // Word lists are rebuilt when needed instead of stored, which roughly halves the space used.
+    function packSeenHistory() {
+      return JSON.stringify(state.seenHistory.map(({ tokens, ...rest }) => rest));
+    }
+
+    let historyStorageWarned = false;
+    function saveSeenHistory() {
+      try {
+        localStorage.setItem(STORAGE_SEEN_HISTORY_KEY, packSeenHistory());
+      } catch (e) {
+        if (historyStorageWarned) return;
+        historyStorageWarned = true;
+        showToast("⚠️ Browser storage is full: question history could not be saved. Export a backup and delete old quizzes.", 8000);
+      }
+    }
+
+    // asOldest: used when adding the saved banks, so recently played items stay "most recent".
+    function recordQuestionsInSeenHistory(questions, { asOldest = false } = {}) {
       if (!Array.isArray(questions) || !questions.length) return;
       const keyOf = (h) => `${h.normText}|${h.answerFp}`;
       const existing = new Set(state.seenHistory.map(keyOf));
+      const added = [];
       questions.forEach((rawQ) => {
         const q = normalizeQuestionItem(rawQ);
         if (!q) return;
         const entry = buildHistoryEntry(q);
         if (entry.normText && !existing.has(keyOf(entry))) {
           existing.add(keyOf(entry));
-          state.seenHistory.push(entry);
+          added.push(entry);
         }
       });
-      state.seenHistory = state.seenHistory.slice(-400);
+      state.seenHistory = trimSeenHistory(asOldest ? [...added, ...state.seenHistory] : [...state.seenHistory, ...added]);
       savePersistedData();
       updateSeenHistoryCountDom();
+    }
+
+    function backfillHistoryFromBanks() {
+      const all = [DEFAULT_DECK, ...state.decks].flatMap((d) => (d && d.questions) || []);
+      recordQuestionsInSeenHistory(all, { asOldest: true });
+    }
+
+    // Runs once, so "Clear History" stays cleared afterwards.
+    function backfillHistoryOnce() {
+      try {
+        if (localStorage.getItem(HISTORY_BACKFILL_KEY)) return;
+        backfillHistoryFromBanks();
+        localStorage.setItem(HISTORY_BACKFILL_KEY, "1");
+      } catch (e) {}
+    }
+
+    /* ---------- "Same song / same picture" matching ---------- */
+    function foldKey(text) {
+      return normMatch(text).replace(/ /g, "");
+    }
+
+    // "Gyöngyhajú lány (Remastered 2005) - Live" and "Gyongyhaju lany" are one song.
+    function songKeys(title, artist) {
+      const skip = new Set(["feat", "ft", "featuring", "and", "es", "the", "with", "x", "egyuttes", "zenekar", "band"]);
+      return {
+        title: stripTitleNoise(title).replace(/ /g, "") || foldKey(title),
+        artist: normMatch(artist).split(" ").filter((t) => t && !skip.has(t))
+      };
+    }
+
+    // Every name a picture answer is known by: what players see, plus the English / scientific names.
+    function pictureKeys(kind, label, alt) {
+      const keys = new Set();
+      [label, ...(Array.isArray(alt) ? alt : [])].forEach((name) => {
+        if (!name) return;
+        keys.add(foldKey(name));
+        if (kind === "city") keys.add(foldKey(String(name).split(",")[0]));
+      });
+      keys.delete("");
+      return keys;
+    }
+
+    function mediaIdentity(q) {
+      if (q.type === "song_guess") return { song: songKeys(q.title, q.artist) };
+      const label = Array.isArray(q.options) ? q.options[q.correct] || "" : "";
+      return { kind: q.kind || "", keys: pictureKeys(q.kind, label, q.alt) };
+    }
+
+    // Older history entries only have the display label ("🎵 Title — Artist", "🏙️ City, Country").
+    function mediaIdentityOfEntry(h) {
+      const fp = String(h.answerFp || "");
+      const label = String(h.label || "").replace(/^\S+ /, "");
+      if (fp.startsWith("song:")) {
+        const cut = label.lastIndexOf(" — ");
+        const parts = cut > 0 ? [label.slice(0, cut), label.slice(cut + 3)] : fp.slice(5).split("|");
+        return { song: songKeys(parts[0], parts[1] || "") };
+      }
+      const [, kind, ...rest] = fp.split(":");
+      return { kind, keys: pictureKeys(kind, label || rest.join(":"), h.alt) };
+    }
+
+    function sameMedia(a, b) {
+      if (a.song && b.song) {
+        return !!a.song.title && a.song.title === b.song.title && a.song.artist.some((t) => b.song.artist.includes(t));
+      }
+      if (a.keys && b.keys) return a.kind === b.kind && [...a.keys].some((k) => b.keys.has(k));
+      return false;
     }
 
     function isDuplicateQuestion(candidateQ, extraEntries = []) {
@@ -3434,6 +3554,14 @@
       const candNorm = normalizeQuestionTextKey(candText);
       const candTokens = extractContentTokens(candText);
       const candAnsFp = getQuestionAnswerFingerprint(candidateQ);
+
+      if (candIsSong) {
+        const me = mediaIdentity(candidateQ);
+        return (
+          state.seenHistory.some((h) => /^(song|img):/.test(String(h.answerFp || "")) && sameMedia(me, mediaIdentityOfEntry(h))) ||
+          extraEntries.some((q) => (q.type === "song_guess" || q.type === "image_guess") && sameMedia(me, mediaIdentity(q)))
+        );
+      }
 
       const pool = [
         ...state.seenHistory.map((h) => ({
@@ -3452,11 +3580,8 @@
         if (!item.normText) continue;
         const itemIsSong = /^(song|img):/.test(String(item.answerFp || ""));
 
-        // Songs are only ever duplicates of the exact same song (title + artist).
-        if (candIsSong || itemIsSong) {
-          if (candIsSong && itemIsSong && (candAnsFp === item.answerFp || item.normText === candNorm)) return true;
-          continue;
-        }
+        // Songs and pictures are handled above and never count against normal questions.
+        if (itemIsSong) continue;
 
         if (item.normText === candNorm) return true;
         const sim = computeJaccardSimilarity(candTokens, item.tokens);
@@ -3578,8 +3703,9 @@
             }
           }
           if (Array.isArray(parsed.seenHistory)) {
-            state.seenHistory = parsed.seenHistory.slice(-400);
+            state.seenHistory = trimSeenHistory(parsed.seenHistory);
           }
+          backfillHistoryFromBanks();
           savePersistedData();
           updateSeenHistoryCountDom();
           showToast("✅ Backup restored to localStorage!");
@@ -3765,7 +3891,7 @@ ${exclusionBlock}${immediateAvoidBlock}
 Output ONLY a valid JSON array with no extra text using these exact schemas:
 ${typeRules.schemaBlock}`;
 
-      const response = await fetch(endpoint, {
+      const response = await geminiFetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -4912,7 +5038,7 @@ ${schemaBlock}`;
           : "Write category, question and note in English.";
       const exclusion =
         excludeLabels && excludeLabels.length
-          ? `\nDo NOT use any of these songs again:\n- ${excludeLabels.slice(-120).join("\n- ")}`
+          ? `\nDo NOT use any of these songs again:\n- ${excludeLabels.slice(-300).join("\n- ")}`
           : "";
 
       const prompt = `You are writing "Name That Tune" questions for a multiplayer trivia game. Players hear a 30-second Apple Music / iTunes preview of the ORIGINAL studio recording and must identify it.
@@ -4950,7 +5076,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
   }
 ]`;
 
-      const response = await fetch(endpoint, {
+      const response = await geminiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
@@ -4993,6 +5119,182 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
       }
       state.game.totalQuestions = state.activeDeck.questions.length;
       return targetDeckTitle;
+    }
+
+    /* ---------- Music round from artists' own catalogues: every pick already has a clip ---------- */
+    async function deezerArtistSongs(artist) {
+      const q = `artist:"${artist.replace(/"/g, " ")}"`;
+      const data = await deezerCall("https://api.deezer.com/search?limit=60&output=jsonp&q=" + encodeURIComponent(q));
+      const list = data && Array.isArray(data.data) ? data.data : [];
+      // Most popular first.
+      return list.slice().sort((a, b) => (b.rank || 0) - (a.rank || 0)).map((d) => ({ ...deezerToResult(d), source: "deezer" }));
+    }
+
+    async function itunesArtistSongs(artist) {
+      await itunesThrottle();
+      const url =
+        "https://itunes.apple.com/search?term=" + encodeURIComponent(artist) +
+        "&media=music&entity=song&attribute=artistTerm&limit=60&country=HU";
+      let data = null;
+      try {
+        const r = await fetch(url);
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        data = await r.json();
+      } catch (e) {
+        data = await jsonpFetch(url);
+      }
+      return (data && Array.isArray(data.results) ? data.results : []).map((r) => ({ ...r, source: "itunes" }));
+    }
+
+    // Songs by exactly this artist, one per title, without karaoke / live / remix copies.
+    function usableArtistSongs(results, artist) {
+      const wanted = songKeys("x", artist).artist;
+      const titles = new Set();
+      return results.filter((r) => {
+        if (!r.previewUrl || !isSafeMediaUrl(String(r.previewUrl).replace(/^http:/, "https:"))) return false;
+        const got = songKeys("x", r.artistName).artist;
+        if (!wanted.length || wanted.filter((t) => got.includes(t)).length / wanted.length < 0.5) return false;
+        const hay = normMatch(`${r.trackName} ${r.collectionName || ""}`);
+        if (/\b(karaoke|tribute|instrumental|lullaby|remix|live|koncert|demo|medley|egyveleg)\b/.test(hay)) return false;
+        const key = songKeys(r.trackName, r.artistName).title;
+        if (!key || titles.has(key)) return false;
+        titles.add(key);
+        return true;
+      });
+    }
+
+    async function catalogueSongs(artist) {
+      let songs = [];
+      let reached = false;
+      try {
+        songs = usableArtistSongs(await deezerArtistSongs(artist), artist);
+        reached = true;
+      } catch (e) {
+        providerState.deezerError = e && e.message ? e.message : "Deezer lookup failed";
+      }
+      if (songs.length < 3 && providerState.itunesFails < 2) {
+        try {
+          const more = usableArtistSongs(await itunesArtistSongs(artist), artist);
+          reached = true;
+          if (more.length > songs.length) songs = more;
+        } catch (e) {
+          providerState.itunesFails++;
+        }
+      }
+      if (!reached) throw new Error("CATALOGUE_NETWORK");
+      return songs;
+    }
+
+    function cleanSongTitle(title) {
+      return String(title || "")
+        .replace(/\s*[([][^)\]]*(remaster|version|verzió|edit|mix|mono|stereo|feat)[^)\]]*[)\]]/gi, "")
+        .replace(/\s+-\s+[^-]*(remaster|version|edit|mix)[^-]*$/i, "")
+        .trim() || String(title || "").trim();
+    }
+
+    function buildCatalogueQuestion(pick, pool, askFor) {
+      const others = shuffleArray(pool.filter((p) => p !== pick));
+      const label = (p, mode) => formatSongAnswer(p.title, p.artist, mode);
+      const wrongFor = (mode) => {
+        // Title questions prefer other songs by the same artist, which is the harder choice.
+        const ordered = mode === "title"
+          ? [...others.filter((p) => p.artist === pick.artist), ...others.filter((p) => p.artist !== pick.artist)]
+          : others;
+        const seen = new Set([label(pick, mode).toLowerCase()]);
+        const out = [];
+        for (const p of ordered) {
+          const text = label(p, mode);
+          if (seen.has(text.toLowerCase())) continue;
+          seen.add(text.toLowerCase());
+          out.push(text);
+          if (out.length === 3) break;
+        }
+        return out;
+      };
+      let mode = askFor;
+      let distractors = wrongFor(mode);
+      if (distractors.length < 2) { // e.g. "who performs this?" with only one artist
+        mode = "title";
+        distractors = wrongFor(mode);
+      }
+      const hu = state.aiLanguage === "Hungarian";
+      const question = !hu
+        ? defaultSongQuestion(mode)
+        : mode === "title" ? "Mi a dal címe?" : mode === "artist" ? "Ki az előadó?" : "Melyik dal szól?";
+      return {
+        type: "song_guess",
+        askFor: mode,
+        category: hu ? "Zene · Melyik dal?" : "Music · Name That Tune",
+        question,
+        title: pick.title,
+        artist: pick.artist,
+        distractors,
+        audio: pick.audio,
+        time: 20
+      };
+    }
+
+    async function buildCatalogueRound({ apiKey, model, vibe, desired, typedArtists, feedback }) {
+      let artists = typedArtists;
+      if (!artists.length) {
+        feedback("loading", "⏳ Asking Gemini which artists fit…");
+        const list = await geminiJsonArray({
+          apiKey,
+          model,
+          prompt: `Name 30 real music artists or bands that fit this theme: ${vibe}. Include well-known and less obvious ones, each with songs on Apple Music or Deezer. Spell each name exactly as on those services. Output ONLY a JSON array of strings.`
+        });
+        artists = shuffleArray(list.map((a) => String(a && a.name ? a.name : a || "").trim()).filter(Boolean));
+      }
+      if (!artists.length) throw new Error("No artists to search for.");
+
+      // How far down each artist's popularity list to reach.
+      const difficulty = String(state.aiDifficulty || "");
+      const depth = /^easy/i.test(difficulty) ? 8 : /^spicy|hard/i.test(difficulty) ? 60 : 20;
+      const pool = [];       // every song found, also used for wrong answers
+      const perArtist = [];  // unused songs, one queue per artist
+      let netFails = 0;
+      let searched = 0;
+      // Aim for a different artist per song; after 24 searches settle for two per artist.
+      const enough = () => perArtist.length >= desired + 3 || (searched >= 24 && perArtist.reduce((n, q) => n + q.length, 0) >= desired * 2);
+
+      for (const artist of artists) {
+        if (enough()) break;
+        await whenVisible();
+        feedback("loading", `🔎 Reading catalogue ${++searched}: ${escapeHtml(artist)}…`);
+        let songs;
+        try {
+          songs = await catalogueSongs(artist);
+          netFails = 0;
+        } catch (e) {
+          if (++netFails >= 3) throw new Error("Could not reach Deezer or iTunes 3 times in a row. Check your connection, VPN or content blockers.");
+          continue;
+        }
+        const entries = songs.slice(0, depth).map((r) => ({
+          title: cleanSongTitle(r.trackName),
+          artist: r.artistName,
+          audio: r.source === "deezer" ? buildAudioFromDeezer(r) : buildAudioFromResult(r)
+        }));
+        pool.push(...entries);
+        const fresh = shuffleArray(entries.filter((p) => !isDuplicateQuestion({ type: "song_guess", title: p.title, artist: p.artist })));
+        if (fresh.length) perArtist.push(fresh);
+      }
+
+      // One song per artist first, then a second round, and so on.
+      const accepted = [];
+      let queues = shuffleArray(perArtist);
+      const maxRounds = typedArtists.length ? 20 : 3;
+      for (let round = 0; round < maxRounds && accepted.length < desired && queues.length; round++) {
+        for (const queue of queues) {
+          if (accepted.length >= desired) break;
+          const pick = queue.pop();
+          if (!pick || isDuplicateQuestion({ type: "song_guess", title: pick.title, artist: pick.artist }, accepted)) continue;
+          const askFor = state.aiAskMode === "mixed" ? ["title", "artist", "both"][Math.floor(Math.random() * 3)] : state.aiAskMode;
+          const q = normalizeQuestionItem(buildCatalogueQuestion(pick, pool, askFor), accepted.length);
+          if (q) accepted.push(q);
+        }
+        queues = queues.filter((q) => q.length);
+      }
+      return { accepted, searched };
     }
 
     async function handleGenerateMusicRound() {
@@ -5053,8 +5355,20 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         let checked = 0;
         let lastStatus = "";
         const sourceCounts = { itunes: 0, deezer: 0 };
+        const catalogue = byId("musicMethodSelect").value === "catalogue";
+        let searched = 0;
 
-        while (accepted.length < desired && attempts < 3) {
+        if (catalogue) {
+          const typedArtists = byId("musicArtistsInput").value.split(/[,;\n]/).map((a) => a.trim()).filter(Boolean);
+          const built = await buildCatalogueRound({ apiKey, model, vibe, desired, typedArtists, feedback });
+          searched = built.searched;
+          built.accepted.forEach((q) => {
+            accepted.push(q);
+            sourceCounts[q.audio && q.audio.source === "deezer" ? "deezer" : "itunes"]++;
+          });
+        }
+
+        while (!catalogue && accepted.length < desired && attempts < 3) {
           attempts++;
           const needed = desired - accepted.length;
           const ask = Math.min(30, Math.ceil(needed * 1.6) + 1);
@@ -5076,7 +5390,10 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
             const title = String(raw.title || "").trim();
             const artist = String(raw.artist || "").trim();
             if (!title || !artist) continue;
-            if (isDuplicateQuestion({ type: "song_guess", title, artist }, accepted)) continue;
+            if (isDuplicateQuestion({ type: "song_guess", title, artist }, accepted)) {
+              rejected.push(`🎵 ${title} — ${artist}`); // otherwise Gemini may offer it again next pass
+              continue;
+            }
 
             checked++;
             feedback("loading", `🔎 Verifying song ${checked}… (${accepted.length}/${desired} ready)${lastStatus ? " · last: " + lastStatus : ""}`);
@@ -5107,6 +5424,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         }
 
         if (!accepted.length) {
+          if (catalogue) throw new Error("No new songs found in those catalogues. Name other artists or widen the topic.");
           throw new Error("No songs with a playable iTunes clip could be verified. Try a different vibe.");
         }
 
@@ -5122,7 +5440,12 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         const via = [sourceCounts.itunes ? `${sourceCounts.itunes} via iTunes` : "", sourceCounts.deezer ? `${sourceCounts.deezer} via Deezer` : ""]
           .filter(Boolean)
           .join(", ");
-        const short = accepted.length < desired ? ` Wanted ${desired}; ${notFound} suggestion(s) had no playable clip.` : "";
+        const short =
+          accepted.length >= desired
+            ? ""
+            : catalogue
+            ? ` Wanted ${desired}; only that many new songs in ${searched} catalogue(s).`
+            : ` Wanted ${desired}; ${notFound} suggestion(s) had no playable clip.`;
         const dzNote = providerState.deezerError ? ` (${providerState.deezerError})` : "";
         feedback("success", `✅ Added ${accepted.length} verified song question(s) to "${targetTitle}" — ${via}.${short}${dzNote}`);
         showToast(`🎵 Music round ready: ${accepted.length} songs!`);
@@ -5706,9 +6029,82 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
     }
 
     /* ---------- Gemini suggestions ---------- */
+    /* ---------- Keeping the phone awake and surviving interruptions ---------- */
+    let wakeLock = null;
+    let wakeLockPending = false;
+    async function syncWakeLock() {
+      if (!navigator.wakeLock || wakeLockPending) return;
+      const wanted = document.visibilityState === "visible" && (state.isGeneratingAi || state.mode !== "setup");
+      wakeLockPending = true;
+      try {
+        if (wanted && (!wakeLock || wakeLock.released)) wakeLock = await navigator.wakeLock.request("screen");
+        else if (!wanted && wakeLock) {
+          await wakeLock.release();
+          wakeLock = null;
+        }
+      } catch (e) {} // low battery mode and some browsers refuse; the game works without it
+      wakeLockPending = false;
+    }
+
+    function whenVisible() {
+      if (document.visibilityState !== "hidden") return Promise.resolve();
+      return new Promise((resolve) => {
+        const check = () => {
+          if (document.visibilityState === "hidden") return;
+          document.removeEventListener("visibilitychange", check);
+          resolve();
+        };
+        document.addEventListener("visibilitychange", check);
+      });
+    }
+
+    // A Gemini request cut off by a locked screen or a network change is sent again (3 tries).
+    async function geminiFetch(endpoint, options) {
+      for (let attempt = 1; ; attempt++) {
+        await whenVisible();
+        try {
+          const response = await fetch(endpoint, options);
+          const body = await response.text(); // the connection can also drop while the answer downloads
+          return { ok: response.ok, status: response.status, text: async () => body, json: async () => JSON.parse(body) };
+        } catch (e) {
+          if (attempt >= 3) throw e;
+          showToast("📶 Connection interrupted, trying again…", 3000);
+          await whenVisible();
+          await sleep(2000);
+        }
+      }
+    }
+
+    // PeerJS can lose its link to the room-code server while players stay connected. Get it back.
+    const RECOVERABLE_PEER_ERRORS = ["network", "server-error", "socket-error", "socket-closed"];
+    function keepPeerConnected(peer) {
+      let delay = 1000;
+      let timer = null;
+      const retry = () => {
+        timer = null;
+        if (peer !== state.peer || peer.destroyed || !peer.disconnected) return;
+        try { peer.reconnect(); } catch (e) {}
+        delay = Math.min(delay * 2, 15000);
+        timer = setTimeout(retry, delay);
+      };
+      peer.on("disconnected", () => {
+        if (peer !== state.peer || peer.destroyed || timer) return;
+        setConnIndicator("Reconnecting…", "error");
+        timer = setTimeout(retry, delay);
+      });
+      peer.on("open", () => { delay = 1000; });
+    }
+
+    function reconnectPeerNow() {
+      const peer = state.peer;
+      if (peer && !peer.destroyed && peer.disconnected) {
+        try { peer.reconnect(); } catch (e) {}
+      }
+    }
+
     async function geminiJsonArray({ apiKey, model, prompt, temperature = 0.9 }) {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const response = await fetch(endpoint, {
+      const response = await geminiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
@@ -5730,7 +6126,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
 
     function buildPictureExclusion(excludeLabels) {
       return excludeLabels && excludeLabels.length
-        ? `\nDo NOT use any of these again:\n- ${excludeLabels.slice(-120).join("\n- ")}`
+        ? `\nDo NOT use any of these again:\n- ${excludeLabels.slice(-300).join("\n- ")}`
         : "";
     }
 
@@ -5955,6 +6351,13 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             const raw = batch[i] || {};
             let answerLabel = "";
             let lookup = null;
+            const alt = (
+              kind === "movie"
+                ? [raw.title && raw.year ? `${raw.title} (${raw.year})` : raw.title]
+                : kind === "city"
+                ? [raw.cityEnglish]
+                : [raw.scientificName, raw.englishName]
+            ).map((a) => String(a || "").trim()).filter(Boolean);
 
             if (kind === "movie") {
               const title = String(raw.title || "").trim();
@@ -5982,7 +6385,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
                 : () => findNaturePhoto(sci, eng);
             }
 
-            if (isDuplicateQuestion({ type: "image_guess", kind, options: [answerLabel], correct: 0 }, accepted)) {
+            if (isDuplicateQuestion({ type: "image_guess", kind, options: [answerLabel], correct: 0, alt }, accepted)) {
               diagNote("already used earlier");
               rejected.push(`${labelPrefix} ${answerLabel}`); // tell Gemini not to suggest it again in the next pass
               continue;
@@ -6051,6 +6454,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
                 kind,
                 category: kind === "movie" ? "Movies · Scene" : kind === "city" ? "Geography · City" : raw.kind === "animal" ? "Nature · Animal" : "Nature · Plant",
                 answer: answerLabel,
+                alt,
                 distractors: distractors.slice(0, 3),
                 image: media.image,
                 note: raw.note
@@ -6395,7 +6799,10 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         }
       });
 
+      let roomWasOpen = false;
+      keepPeerConnected(state.peer);
       state.peer.on("open", () => {
+        roomWasOpen = true;
         setConnIndicator(`Room ${state.roomCode}`, "live");
         playTone(680, 0.1, "triangle", 0.06);
         render();
@@ -6407,7 +6814,13 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
       state.peer.on("error", (err) => {
         if (err && err.type === "unavailable-id") {
+          // While reconnecting, the server may not have released our own code yet: try again, keep the room.
+          if (roomWasOpen) return;
           createRoomAsHostPlayer(false);
+          return;
+        }
+        if (roomWasOpen && err && RECOVERABLE_PEER_ERRORS.includes(err.type)) {
+          setConnIndicator("Reconnecting…", "error");
           return;
         }
         setConnIndicator("Network Issue", "error");
@@ -6927,6 +7340,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       }, 15000);
 
       state.peer.on("open", (myPeerId) => {
+        if (state.guestClient.conn) return; // a reconnect to the room server, not a new join
         state.game.myPlayerId = myPeerId;
         const conn = state.peer.connect(PEER_PREFIX + cleanCode, { reliable: true });
         state.guestClient.conn = conn;
@@ -6981,7 +7395,11 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         });
       });
 
+      keepPeerConnected(state.peer);
       state.peer.on("error", (err) => {
+        // Already talking to the host directly: losing the room server does not matter.
+        const linked = state.guestClient.conn && state.guestClient.conn.open;
+        if (linked && RECOVERABLE_PEER_ERRORS.includes(err.type)) return;
         clearTimeout(timeoutHandle);
         state.guestClient.connecting = false;
         setConnIndicator("Error", "error");
@@ -8973,6 +9391,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             break;
           case "generate-music-round":
             handleGenerateMusicRound();
+            syncWakeLock();
             break;
           case "test-itunes":
             testItunesAndAudio();
@@ -9078,8 +9497,18 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       if (roomQuery) {
         state.joinCodeInput = roomQuery.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
       }
+      backfillHistoryOnce();
       bindDelegatedEvents();
+      byId("musicMethodSelect").addEventListener("change", (e) => {
+        byId("musicArtistsInput").classList.toggle("hidden", e.target.value !== "catalogue");
+      });
       render();
+      setInterval(syncWakeLock, 1500);
+      document.addEventListener("visibilitychange", () => {
+        syncWakeLock();
+        if (document.visibilityState === "visible") reconnectPeerNow();
+      });
+      window.addEventListener("online", reconnectPeerNow);
     });
   </script>
 </body>
