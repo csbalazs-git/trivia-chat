@@ -848,22 +848,22 @@
           Ready — paste your Gemini API key above and tap Generate.
         </div>
 
-        <!-- 🎵 Music Round (iTunes previews) -->
+        <!-- 🎵 Music Round (Deezer previews) -->
         <div class="p-3 rounded-2xl th-inset border space-y-2.5">
           <div class="flex items-center justify-between gap-2 flex-wrap">
             <span class="text-[10px] font-extrabold uppercase tracking-wider th-text-gold">
-              🎵 Music Round · iTunes 30s Previews
+              🎵 Music Round · Deezer 30s Previews
             </span>
             <button
               type="button"
-              data-action="test-itunes"
+              data-action="test-deezer"
               class="px-2.5 py-1 rounded-lg th-card border text-[10px] font-extrabold th-text-muted hover:text-white cursor-pointer"
             >
-              🔌 Test iTunes + Audio
+              🔌 Test Deezer + Audio
             </button>
           </div>
           <p class="text-[10px] th-text-muted leading-relaxed">
-            Gemini suggests real songs, your browser verifies each one on iTunes and attaches a playable clip. Uses the key, model, language, difficulty, series name &amp; append settings above.
+            Gemini suggests real songs, your browser verifies each one on Deezer and attaches a playable clip. Uses the key, model, language, difficulty, series name &amp; append settings above.
           </p>
 
           <div class="space-y-1">
@@ -912,7 +912,7 @@
               <option value="catalogue">From artists' catalogues (more variety)</option>
             </select>
           </label>
-          <input id="musicArtistsInput" type="text" placeholder="Catalogue only, optional: artists, e.g. Omega, Edda Művek" class="hidden w-full px-3.5 py-3 rounded-2xl th-inset border th-border text-sm font-semibold th-text-main" />
+          <input id="musicArtistsInput" type="text" placeholder="Optional artists: Edda Művek, Omega - Gyöngyhajú lány" class="hidden w-full px-3.5 py-3 rounded-2xl th-inset border th-border text-sm font-semibold th-text-main" />
 
           <button
             type="button"
@@ -929,7 +929,7 @@
             aria-live="polite"
             class="p-3 rounded-2xl th-card border th-border text-xs font-bold th-text-muted leading-relaxed"
           >
-            Tip: tap "Test iTunes + Audio" first to confirm your browser can reach iTunes and play clips.
+            Tip: tap "Test Deezer + Audio" first to confirm your browser can reach Deezer and play clips.
           </div>
         </div>
 
@@ -1593,7 +1593,7 @@
 
     const THEME_ORDER = ["monstera", "clean", "contrast", "sakura", "espresso", "danube"];
     const STORAGE_THEME_KEY = "bfa_arena_theme_v1";
-    const APP_BUILD = "2027-01-01-b28";
+    const APP_BUILD = "2027-01-01-b30";
     let buildWarned = false;
     const STORAGE_TEXT_SIZE_KEY = "bfa_text_size_v1";
     const TEXT_SIZE_LEVELS = [
@@ -3068,10 +3068,13 @@
       clearInterval(state.guestClient.localTimerInterval);
       clearInterval(state.guestClient.localRevealInterval);
 
+      const oldGuestConn = state.guestClient.conn;
+      state.guestClient.conn = null; // first, so its "close" is not reported as a lost connection
       try {
-        if (state.guestClient.conn) state.guestClient.conn.close();
+        if (oldGuestConn) oldGuestConn.close();
       } catch (e) {}
-      state.guestClient.conn = null;
+      state.guestClient.connecting = false;
+      state.guestClient.errorMsg = "";
 
       Object.values(state.hostEngine.connections).forEach((c) => {
         try { c.close(); } catch (e) {}
@@ -3194,11 +3197,34 @@
       } catch (e) {}
     }
 
+    // History is only written for questions that were really stored, or they would be blocked without existing.
+    function saveNewQuestions(questions) {
+      if (!savePersistedData()) return false;
+      recordQuestionsInSeenHistory(questions);
+      return true;
+    }
+
+    function reportNotSaved(count, statusId) {
+      setAiGenerationFeedback(
+        "error",
+        `⚠️ ${count} question(s) are ready to play, but browser storage is full, so they were NOT saved and will be lost on reload. Delete old quizzes (export them first), then generate again.`,
+        statusId
+      );
+      showToast("⚠️ Storage full: the new quiz was NOT saved.", 8000);
+    }
+
+    // Returns false when the quizzes themselves could not be stored.
     function savePersistedData() {
       saveSeenHistory(); // on its own, so a full quiz bank cannot silently stop the history from saving
+      let decksSaved = true;
       try {
         localStorage.setItem(STORAGE_DECKS_KEY, JSON.stringify(state.decks));
         localStorage.setItem(STORAGE_ACTIVE_ID_KEY, state.activeDeck.id);
+      } catch (e) {
+        decksSaved = false;
+        showToast("⚠️ Storage full: quiz changes were not saved.", 6000);
+      }
+      try {
         localStorage.setItem(
           STORAGE_SERIES_TOTALS_KEY,
           JSON.stringify({
@@ -3230,6 +3256,7 @@
           })
         );
       } catch (e) {}
+      return decksSaved;
     }
 
     /*************************************************************************
@@ -3876,7 +3903,7 @@
           : "Write ALL questions, categories, options, items, units, and notes in English.";
       const exclusionBlock =
         excludeLabels && excludeLabels.length
-          ? `\nDo NOT repeat or closely paraphrase any of these previously used questions or answers:\n- ${excludeLabels.slice(-80).join("\n- ")}`
+          ? `\nDo NOT repeat or closely paraphrase any of these previously used questions or answers:\n- ${excludeLabels.join("\n- ")}`
           : "";
       const immediateAvoidBlock =
         extraAvoidTexts && extraAvoidTexts.length
@@ -3944,22 +3971,28 @@ ${typeRules.schemaBlock}`;
       });
       // Second opinion: a strict fact-check pass removes wrong answer keys and questions with two correct options.
       let checkedOut = 0;
+      let unchecked = 0;
+      let rejectedByCheck = [];
       if (verify !== false && kept.length) {
         try {
           // Larger models write the questions; the fast model checks them, to shorten the wait.
           const checker = model.includes("flash-lite") ? model : FACT_CHECK_MODEL;
           const bad = await findProblemQuestions({ apiKey, model: checker, items: kept, language });
-          if (bad.size && bad.size < kept.length) {
+          if (bad.size) {
             checkedOut = bad.size;
+            rejectedByCheck = kept.filter((_, i) => bad.has(i)).map((q) => String(q.question || "")).filter(Boolean);
             kept = kept.filter((_, i) => !bad.has(i));
           }
         } catch (e) {
-          // The check is a bonus: if it fails (quota, network), keep the questions rather than blocking generation.
+          // If the check itself fails (quota, network), keep the questions but say they were not checked.
+          unchecked = kept.length;
         }
       }
       kept.droppedByType = wrongType;
       kept.droppedImperial = imperial;
       kept.droppedByCheck = checkedOut;
+      kept.unchecked = unchecked;
+      kept.rejectedByCheck = rejectedByCheck;
       return kept;
     }
 
@@ -3993,6 +4026,14 @@ ${JSON.stringify(compact)}`;
         if (v && v.ok === false && Number.isInteger(v.i) && v.i >= 0 && v.i < items.length) bad.add(v.i);
       });
       return bad;
+    }
+
+    function promptExclusions(history, current, maxHistory, maxCurrent) {
+      const inQuiz = new Set(current);
+      return [
+        ...history.filter((l) => l && !inQuiz.has(l)).slice(-maxHistory),
+        ...current.filter(Boolean).slice(-maxCurrent)
+      ];
     }
 
     async function handleGenerateGeminiQuestions() {
@@ -4051,10 +4092,12 @@ ${JSON.stringify(compact)}`;
       setAiGenerationFeedback("loading", `⏳ Generating ${desiredCount} fresh questions with ${model}...`);
 
       try {
-        const excludeLabels = [
-          ...state.seenHistory.map((h) => h.label).filter(Boolean),
-          ...state.activeDeck.questions.map((q) => q.question).filter(Boolean)
-        ];
+        const excludeLabels = promptExclusions(
+          state.seenHistory.filter((h) => historyGroup(h) === "text").map((h) => h.label),
+          state.activeDeck.questions.filter((q) => q.type !== "song_guess" && q.type !== "image_guess").map((q) => String(q.question || "").slice(0, 90)),
+          80,
+          40
+        );
 
         const accepted = [];
         const rejectedTexts = [];
@@ -4062,54 +4105,66 @@ ${JSON.stringify(compact)}`;
         let wrongTypeTotal = 0;
         let imperialTotal = 0;
         let checkTotal = 0;
+        let uncheckedTotal = 0;
 
-        while (accepted.length < desiredCount && attempts < 3) {
-          attempts++;
-          const needed = desiredCount - accepted.length;
-          setAiGenerationFeedback(
-            "loading",
-            attempts === 1
-              ? `⏳ Requesting ${needed} questions & checking against ${state.seenHistory.length} seen items...`
-              : `⏳ Filtered duplicates — requesting ${needed} replacement question(s) (pass ${attempts}/3)...`
-          );
+        let stoppedBy = "";
+        try {
+          while (accepted.length < desiredCount && attempts < 3) {
+            attempts++;
+            const needed = desiredCount - accepted.length;
+            setAiGenerationFeedback(
+              "loading",
+              attempts === 1
+                ? `⏳ Requesting ${needed} questions & checking against ${state.seenHistory.length} seen items...`
+                : `⏳ Filtered duplicates — requesting ${needed} replacement question(s) (pass ${attempts}/3)...`
+            );
 
-          const batch = await callGeminiGenerateQuestions({
-            apiKey,
-            model,
-            topics,
-            count: Math.min(30, Math.ceil(needed * 1.3)), // a few spares: the fact-check may remove some
-            language: state.aiLanguage,
-            difficulty: state.aiDifficulty,
-            allowedTypes,
-            excludeLabels,
-            extraAvoidTexts: rejectedTexts,
-            verify: true
-          });
-
-          wrongTypeTotal += batch.droppedByType || 0;
-          imperialTotal += batch.droppedImperial || 0;
-          checkTotal += batch.droppedByCheck || 0;
-          const { uniqueQuestions, duplicateCount } = deduplicateQuestionBatch(batch);
-          if (duplicateCount > 0) {
-            batch.forEach((raw) => {
-              const norm = normalizeQuestionItem(raw);
-              if (norm && isDuplicateGenerated(norm, [...accepted, ...uniqueQuestions])) {
-                rejectedTexts.push(norm.question);
-              }
+            const batch = await callGeminiGenerateQuestions({
+              apiKey,
+              model,
+              topics,
+              count: Math.min(30, Math.ceil(needed * 1.3)), // a few spares: the fact-check may remove some
+              language: state.aiLanguage,
+              difficulty: state.aiDifficulty,
+              allowedTypes,
+              excludeLabels,
+              extraAvoidTexts: rejectedTexts,
+              verify: true
             });
-          }
 
-          for (const q of uniqueQuestions) {
-            if (accepted.length < desiredCount && !isDuplicateGenerated(q, accepted)) {
-              accepted.push(q);
+            wrongTypeTotal += batch.droppedByType || 0;
+            imperialTotal += batch.droppedImperial || 0;
+            checkTotal += batch.droppedByCheck || 0;
+          uncheckedTotal += batch.unchecked || 0;
+          rejectedTexts.push(...(batch.rejectedByCheck || []));
+            const { uniqueQuestions, duplicateCount } = deduplicateQuestionBatch(batch);
+            if (duplicateCount > 0) {
+              batch.forEach((raw) => {
+                const norm = normalizeQuestionItem(raw);
+                if (norm && isDuplicateGenerated(norm, [...accepted, ...uniqueQuestions])) {
+                  rejectedTexts.push(norm.question);
+                }
+              });
+            }
+
+            for (const q of uniqueQuestions) {
+              if (accepted.length < desiredCount && !isDuplicateGenerated(q, accepted)) {
+                accepted.push(q);
+              }
             }
           }
+        } catch (err) {
+          // One failed request must not throw away what is already finished.
+          if (!accepted.length) throw err;
+          stoppedBy = String((err && err.message) || err).slice(0, 90);
         }
 
         if (!accepted.length) {
           throw new Error(
             wrongTypeTotal > 0
               ? "Gemini kept returning question types you deselected. Try again, or adjust the topic."
+              : checkTotal > 0
+              ? "The fact-check rejected every question Gemini wrote. Try again or change the topic."
               : "Could not generate unique questions after deduplication."
           );
         }
@@ -4134,15 +4189,22 @@ ${JSON.stringify(compact)}`;
           targetDeckTitle = newDeck.title;
         }
 
-        recordQuestionsInSeenHistory(accepted);
-        savePersistedData();
+        const saved = saveNewQuestions(accepted);
         if (state.mode === "host") {
           broadcastSyncedGameState();
+        }
+        if (!saved) {
+          reportNotSaved(accepted.length);
+          render();
+          return;
         }
 
         setAiGenerationFeedback(
           "success",
           `✅ Success! ${shouldAppend ? "Appended" : "Added"} ${accepted.length} unique ${state.aiDifficulty} questions to "${targetDeckTitle}" and logged them to seen history.${
+            (accepted.length < desiredCount ? ` Wanted ${desiredCount}.` : "") +
+            (stoppedBy ? ` Stopped early after an error (${stoppedBy}).` : "") +
+            (uncheckedTotal > 0 ? ` ⚠️ The fact-check could not run for ${uncheckedTotal} question(s), so check those yourself.` : "") +
             (wrongTypeTotal > 0 ? ` (Discarded ${wrongTypeTotal} question(s) of deselected types.)` : "") +
             (checkTotal + imperialTotal > 0 ? ` Fact-check removed ${checkTotal + imperialTotal} doubtful question(s).` : "")
           }`
@@ -4397,10 +4459,14 @@ ${schemaBlock}`;
       };
       state.decks.unshift(newDeck);
       state.activeDeck = newDeck;
-      recordQuestionsInSeenHistory(state.draftParsedQuestions);
-      savePersistedData();
+      const saved = saveNewQuestions(state.draftParsedQuestions);
       closeImporterModal();
-      showToast(`🌿 Loaded "${newDeck.title}" (${newDeck.questions.length} questions)!`);
+      showToast(
+        saved
+          ? `🌿 Loaded "${newDeck.title}" (${newDeck.questions.length} questions)!`
+          : "⚠️ Storage is full: this quiz is loaded but NOT saved. Delete old quizzes, then import it again.",
+        saved ? undefined : 8000
+      );
       render();
     }
 
@@ -4536,12 +4602,11 @@ ${schemaBlock}`;
     }
 
     /*************************************************************************
-     * 9C. MUSIC ROUND: AUDIO ENGINE, iTUNES LOOKUP & GEMINI SONG GENERATOR
+     * 9C. MUSIC ROUND: AUDIO ENGINE, DEEZER LOOKUP & GEMINI SONG GENERATOR
      *************************************************************************/
     const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
     const audioState = { url: "", unlocked: false, blocked: false, error: false, loading: false, ended: false };
-    let lastItunesTransport = "";
-    let lastItunesCallAt = 0;
+    let lastLookupAt = 0;
 
     function byId(id) {
       return document.getElementById(id);
@@ -4726,7 +4791,6 @@ ${schemaBlock}`;
       `;
     }
 
-    /* ---------- iTunes Search API (fetch first, JSONP fallback; both work from any web page) ---------- */
     function jsonpHost(url) {
       try { return new URL(url).host; } catch (e) { return "unknown host"; }
     }
@@ -4767,44 +4831,12 @@ ${schemaBlock}`;
       });
     }
 
-    async function itunesThrottle() {
-      const gap = 650; // iTunes allows roughly 20 requests/minute — stay gentle.
-      const wait = lastItunesCallAt + gap - Date.now();
+    /* ---------- Song clips come from Deezer (JSONP, so no CORS issues) ---------- */
+    async function lookupThrottle() {
+      const gap = 200; // Deezer allows about 50 requests per 5 seconds.
+      const wait = lastLookupAt + gap - Date.now();
       if (wait > 0) await sleep(wait);
-      lastItunesCallAt = Date.now();
-    }
-
-    async function itunesSearch(term, country) {
-      await itunesThrottle();
-      const url =
-        "https://itunes.apple.com/search?term=" + encodeURIComponent(term) +
-        "&media=music&entity=song&limit=15&country=" + encodeURIComponent(country);
-      let fetchMsg = "";
-      try {
-        const r = await fetch(url);
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        const data = await r.json();
-        lastItunesTransport = "fetch";
-        return Array.isArray(data.results) ? data.results : [];
-      } catch (e) {
-        fetchMsg = e && e.message ? e.message : String(e);
-      }
-      try {
-        const data = await jsonpFetch(url);
-        lastItunesTransport = "JSONP";
-        return Array.isArray(data.results) ? data.results : [];
-      } catch (e) {
-        throw new Error(`iTunes unreachable (fetch: ${fetchMsg}; JSONP: ${e && e.message ? e.message : e})`);
-      }
-    }
-
-    async function itunesSearchWithRetry(term, country) {
-      try {
-        return await itunesSearch(term, country);
-      } catch (e) {
-        await sleep(2500);
-        return await itunesSearch(term, country);
-      }
+      lastLookupAt = Date.now();
     }
 
     function normMatch(str) {
@@ -4827,7 +4859,7 @@ ${schemaBlock}`;
       );
     }
 
-    function scoreItunesResult(r, wantedTitle, wantedArtist) {
+    function scoreSongResult(r, wantedTitle, wantedArtist) {
       if (!r || !r.previewUrl) return 0;
       const rt = stripTitleNoise(r.trackName);
       const wt = stripTitleNoise(wantedTitle);
@@ -4857,20 +4889,9 @@ ${schemaBlock}`;
       return Math.max(0.01, score);
     }
 
-    function buildAudioFromResult(r) {
-      return {
-        url: String(r.previewUrl).replace(/^http:/, "https:"),
-        trackId: r.trackId || null,
-        artwork: String(r.artworkUrl100 || "").replace("100x100bb", "300x300bb"),
-        year: String(r.releaseDate || "").slice(0, 4),
-        source: "itunes"
-      };
-    }
-
-    const providerState = { itunesFails: 0 };
+    const providerState = { deezerError: "" };
 
     function resetProviderState() {
-      providerState.itunesFails = 0;
       providerState.deezerError = "";
     }
 
@@ -4878,7 +4899,7 @@ ${schemaBlock}`;
       let best = null;
       let bestScore = 0;
       results.forEach((r) => {
-        const sc = scoreItunesResult(r, title, artist);
+        const sc = scoreSongResult(r, title, artist);
         if (sc > bestScore) {
           best = r;
           bestScore = sc;
@@ -4901,7 +4922,7 @@ ${schemaBlock}`;
 
     // Deezer answers HTTP 200 even for errors, so JSONP sees {error:{code,message}}. Code 4 = quota exceeded.
     async function deezerCall(url, retried = false) {
-      await itunesThrottle();
+      await lookupThrottle();
       const data = await jsonpFetch(url);
       const err = data && data.error;
       if (err) {
@@ -4952,41 +4973,21 @@ ${schemaBlock}`;
     }
 
     // Returns audio info, null (song not found anywhere), or throws when no provider can be reached.
-    async function findItunesPreview(title, artist) {
-      let anyReachable = false;
-
-      if (providerState.itunesFails < 2) {
-        for (const country of ["US", "HU"]) {
-          try {
-            const results = await itunesSearchWithRetry(`${title} ${artist}`, country);
-            anyReachable = true;
-            providerState.itunesFails = 0;
-            const best = pickBestResult(results, title, artist);
-            if (best) return buildAudioFromResult(best);
-          } catch (e) {
-            providerState.itunesFails++;
-            break;
-          }
-        }
-      }
-
+    // null = Deezer has no matching clip; throws only when Deezer cannot be reached.
+    async function findSongPreview(title, artist) {
       try {
-        const results = await deezerSearch(title, artist);
-        anyReachable = true;
-        const best = pickBestResult(results, title, artist);
-        if (best) return buildAudioFromDeezer(best);
+        const best = pickBestResult(await deezerSearch(title, artist), title, artist);
+        return best ? buildAudioFromDeezer(best) : null;
       } catch (e) {
         providerState.deezerError = e && e.message ? e.message : "Deezer lookup failed";
+        throw new Error("DEEZER_NETWORK");
       }
-
-      if (!anyReachable) throw new Error("ITUNES_NETWORK");
-      return null;
     }
 
-    // Songs imported from JSON without a clip get resolved right before the match starts.
     async function ensureSongPreviews() {
       const qs = state.activeDeck.questions || [];
       resetProviderState();
+      const all = { playable: qs, skipped: 0 };
       const stale = qs.filter((q) => q.type === "song_guess" && q.audio && q.audio.source === "deezer" && q.audio.trackId);
       for (const q of stale) {
         try {
@@ -4995,34 +4996,41 @@ ${schemaBlock}`;
         } catch (e) {}
       }
       const missing = qs.filter((q) => q.type === "song_guess" && !(q.audio && q.audio.url));
-      if (!missing.length) return true;
+      if (!missing.length) return all;
 
-      showToast(`🎵 Looking up ${missing.length} song clip(s) on iTunes…`, 6000);
+      showToast(`🎵 Looking up ${missing.length} song clip(s) on Deezer…`, 6000);
       let netFails = 0;
+      let unreachable = 0;
       for (const q of missing) {
         try {
-          const audio = await findItunesPreview(q.title, q.artist);
+          const audio = await findSongPreview(q.title, q.artist);
           netFails = 0;
           if (audio) q.audio = audio;
         } catch (e) {
+          unreachable++;
           netFails++;
           if (netFails >= 3) break;
         }
       }
-      const before = qs.length;
-      const kept = qs.filter((q) => q.type !== "song_guess" || (q.audio && q.audio.url));
-      if (kept.length !== before) {
-        state.activeDeck.questions = kept;
-        savePersistedData();
-        showToast(`⚠️ Dropped ${before - kept.length} song(s) with no iTunes clip.`, 4500);
-      } else {
-        savePersistedData();
+      savePersistedData();
+      // Songs without a clip sit out this match only; the saved quiz is never changed here.
+      const playable = qs.filter((q) => q.type !== "song_guess" || (q.audio && q.audio.url));
+      const skipped = qs.length - playable.length;
+      if (!playable.length) {
+        showToast(
+          unreachable
+            ? "📶 Couldn't reach Deezer. Check your signal and tap Start again."
+            : "No Deezer clip was found for any of these songs. They are still in the quiz.",
+          5000
+        );
+        return null;
       }
-      if (!kept.length) {
-        showToast("No playable questions left — try generating a new Music Round.");
-        return false;
+      if (skipped && unreachable && state.offlineStartWarned !== state.activeDeck.id) {
+        state.offlineStartWarned = state.activeDeck.id;
+        showToast(`📶 Couldn't reach Deezer for ${skipped} song(s). Check your signal and tap Start again. If it still fails, the match starts without them.`, 7000);
+        return null;
       }
-      return true;
+      return { playable, skipped };
     }
 
     /* ---------- Gemini song suggestions ---------- */
@@ -5038,19 +5046,19 @@ ${schemaBlock}`;
           : "Write category, question and note in English.";
       const exclusion =
         excludeLabels && excludeLabels.length
-          ? `\nDo NOT use any of these songs again:\n- ${excludeLabels.slice(-300).join("\n- ")}`
+          ? `\nDo NOT use any of these songs again:\n- ${excludeLabels.join("\n- ")}`
           : "";
 
-      const prompt = `You are writing "Name That Tune" questions for a multiplayer trivia game. Players hear a 30-second Apple Music / iTunes preview of the ORIGINAL studio recording and must identify it.
+      const prompt = `You are writing "Name That Tune" questions for a multiplayer trivia game. Players hear a 30-second Deezer preview of the ORIGINAL studio recording and must identify it.
 
 Create ${count} ${difficulty}-difficulty items. Theme / vibe: ${vibe}.
 ${langRule}
 ${askRule}
 
 Rules:
-- Only REAL songs that exist on Apple Music / iTunes. Never invent songs.
+- Only REAL songs that exist on Deezer. Never invent songs.
 - "title" = official song title only (no "feat." credit, no remaster / live / version tags).
-- "artist" = the main credited artist exactly as shown on Apple Music.
+- "artist" = the main credited artist exactly as shown on Deezer.
 - Prefer the original recording. No covers, live versions, remixes or karaoke.
 - Every song must be different and the artists should vary.
 - "distractors" = exactly 3 plausible but WRONG answers in the same format as the correct answer:
@@ -5122,38 +5130,51 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
     }
 
     /* ---------- Music round from artists' own catalogues: every pick already has a clip ---------- */
-    async function deezerArtistSongs(artist) {
-      const q = `artist:"${artist.replace(/"/g, " ")}"`;
-      const data = await deezerCall("https://api.deezer.com/search?limit=60&output=jsonp&q=" + encodeURIComponent(q));
-      const list = data && Array.isArray(data.data) ? data.data : [];
-      // Most popular first.
-      return list.slice().sort((a, b) => (b.rank || 0) - (a.rank || 0)).map((d) => ({ ...deezerToResult(d), source: "deezer" }));
+    // "Edda Művek" is only "Edda Művek": sharing one word with another name is not enough.
+    function artistKey(name) {
+      return songKeys("x", name).artist.join("") || foldKey(name);
     }
 
-    async function itunesArtistSongs(artist) {
-      await itunesThrottle();
-      const url =
-        "https://itunes.apple.com/search?term=" + encodeURIComponent(artist) +
-        "&media=music&entity=song&attribute=artistTerm&limit=60&country=HU";
-      let data = null;
-      try {
-        const r = await fetch(url);
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        data = await r.json();
-      } catch (e) {
-        data = await jsonpFetch(url);
+    function sameArtist(a, b) {
+      return artistKey(a) === artistKey(b);
+    }
+
+    async function deezerList(path) {
+      const join = path.includes("?") ? "&" : "?";
+      const data = await deezerCall("https://api.deezer.com/" + path + join + "output=jsonp");
+      return data && Array.isArray(data.data) ? data.data : [];
+    }
+
+    // Many bands share a name, so a suggested artist is identified by one of their songs.
+    async function findArtistBySong(artist, song) {
+      const a = artist.replace(/"/g, " ");
+      const t = song.replace(/"/g, " ");
+      const wanted = songKeys(song, artist).title;
+      const queries = [`artist:"${a}" track:"${t}"`, `${a} ${t}`];
+      for (const q of queries) {
+        const list = await deezerList("search?limit=25&q=" + encodeURIComponent(q));
+        const hit = list.find((d) => {
+          if (!d.artist || !sameArtist(d.artist.name, artist)) return false;
+          const got = songKeys(d.title_short || d.title, artist).title;
+          return got === wanted || (wanted.length > 3 && got.includes(wanted)) || (got.length > 3 && wanted.includes(got));
+        });
+        if (hit) return hit.artist;
       }
-      return (data && Array.isArray(data.results) ? data.results : []).map((r) => ({ ...r, source: "itunes" }));
+      return null;
     }
 
-    // Songs by exactly this artist, one per title, without karaoke / live / remix copies.
-    function usableArtistSongs(results, artist) {
-      const wanted = songKeys("x", artist).artist;
+    // Typed by the host: the exact name, and of several namesakes the one with most followers.
+    async function findArtistByName(artist) {
+      const list = await deezerList("search/artist?limit=25&q=" + encodeURIComponent(artist));
+      const exact = list.filter((d) => sameArtist(d.name, artist));
+      return exact.sort((a, b) => (b.nb_fan || 0) - (a.nb_fan || 0))[0] || null;
+    }
+
+    // One song per title, without karaoke / live / remix copies. Input is most popular first.
+    function usableArtistSongs(results) {
       const titles = new Set();
       return results.filter((r) => {
-        if (!r.previewUrl || !isSafeMediaUrl(String(r.previewUrl).replace(/^http:/, "https:"))) return false;
-        const got = songKeys("x", r.artistName).artist;
-        if (!wanted.length || wanted.filter((t) => got.includes(t)).length / wanted.length < 0.5) return false;
+        if (!r.previewUrl) return false;
         const hay = normMatch(`${r.trackName} ${r.collectionName || ""}`);
         if (/\b(karaoke|tribute|instrumental|lullaby|remix|live|koncert|demo|medley|egyveleg)\b/.test(hay)) return false;
         const key = songKeys(r.trackName, r.artistName).title;
@@ -5163,26 +5184,12 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
       });
     }
 
-    async function catalogueSongs(artist) {
-      let songs = [];
-      let reached = false;
-      try {
-        songs = usableArtistSongs(await deezerArtistSongs(artist), artist);
-        reached = true;
-      } catch (e) {
-        providerState.deezerError = e && e.message ? e.message : "Deezer lookup failed";
-      }
-      if (songs.length < 3 && providerState.itunesFails < 2) {
-        try {
-          const more = usableArtistSongs(await itunesArtistSongs(artist), artist);
-          reached = true;
-          if (more.length > songs.length) songs = more;
-        } catch (e) {
-          providerState.itunesFails++;
-        }
-      }
-      if (!reached) throw new Error("CATALOGUE_NETWORK");
-      return songs;
+    async function catalogueSongs(wanted) {
+      const found = wanted.song ? await findArtistBySong(wanted.artist, wanted.song) : await findArtistByName(wanted.artist);
+      if (!found || !found.id) return null;
+      const top = await deezerList(`artist/${encodeURIComponent(found.id)}/top?limit=60`);
+      const own = top.filter((d) => d.artist && (d.artist.id === found.id || sameArtist(d.artist.name, wanted.artist)));
+      return { name: found.name, songs: usableArtistSongs(own.map(deezerToResult)) };
     }
 
     function cleanSongTitle(title) {
@@ -5235,15 +5242,27 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
     }
 
     async function buildCatalogueRound({ apiKey, model, vibe, desired, typedArtists, feedback }) {
-      let artists = typedArtists;
+      // "Omega - Gyöngyhajú lány" picks the band with that song when several share a name.
+      let artists = typedArtists.map((text) => {
+        const [artist, ...song] = text.split(/\s+[-–—]\s+/);
+        return { artist: artist.trim(), song: song.join(" - ").trim() };
+      });
       if (!artists.length) {
         feedback("loading", "⏳ Asking Gemini which artists fit…");
         const list = await geminiJsonArray({
           apiKey,
           model,
-          prompt: `Name 30 real music artists or bands that fit this theme: ${vibe}. Include well-known and less obvious ones, each with songs on Apple Music or Deezer. Spell each name exactly as on those services. Output ONLY a JSON array of strings.`
+          temperature: 0.9,
+          prompt: `Name up to 30 real music artists or bands for this theme: "${vibe}".
+Every artist MUST match the theme's country, language, genre and era. If the theme names a country or language (for example Hungarian), list ONLY artists from there. Never pad the list with international or unrelated acts; fewer is fine.
+Include well-known and less obvious ones. For each artist give one of their best-known songs that is on Deezer, so the right artist can be identified. Spell names and titles exactly as on Deezer, with accents.
+Output ONLY a JSON array: [{"artist":"...","song":"..."}]`
         });
-        artists = shuffleArray(list.map((a) => String(a && a.name ? a.name : a || "").trim()).filter(Boolean));
+        artists = shuffleArray(
+          list
+            .map((x) => ({ artist: String((x && x.artist) || "").trim(), song: String((x && x.song) || "").trim() }))
+            .filter((x) => x.artist && x.song)
+        );
       }
       if (!artists.length) throw new Error("No artists to search for.");
 
@@ -5254,25 +5273,34 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
       const perArtist = [];  // unused songs, one queue per artist
       let netFails = 0;
       let searched = 0;
+      const used = [];       // artist names shown to the host
+      const missing = [];
       // Aim for a different artist per song; after 24 searches settle for two per artist.
       const enough = () => perArtist.length >= desired + 3 || (searched >= 24 && perArtist.reduce((n, q) => n + q.length, 0) >= desired * 2);
 
       for (const artist of artists) {
         if (enough()) break;
         await whenVisible();
-        feedback("loading", `🔎 Reading catalogue ${++searched}: ${escapeHtml(artist)}…`);
-        let songs;
+        feedback("loading", `🔎 Reading catalogue ${++searched}: ${artist.artist}…`);
+        let result;
         try {
-          songs = await catalogueSongs(artist);
+          result = await catalogueSongs(artist);
           netFails = 0;
         } catch (e) {
-          if (++netFails >= 3) throw new Error("Could not reach Deezer or iTunes 3 times in a row. Check your connection, VPN or content blockers.");
+          if (++netFails >= 3 && perArtist.length) break; // use what was already read
+          if (netFails >= 3) throw new Error("Could not reach Deezer 3 times in a row. Check your connection, VPN or content blockers.");
           continue;
         }
+        if (!result || !result.songs.length) {
+          missing.push(artist.artist);
+          continue;
+        }
+        used.push(result.name);
+        const songs = result.songs;
         const entries = songs.slice(0, depth).map((r) => ({
           title: cleanSongTitle(r.trackName),
           artist: r.artistName,
-          audio: r.source === "deezer" ? buildAudioFromDeezer(r) : buildAudioFromResult(r)
+          audio: buildAudioFromDeezer(r)
         }));
         pool.push(...entries);
         const fresh = shuffleArray(entries.filter((p) => !isDuplicateQuestion({ type: "song_guess", title: p.title, artist: p.artist })));
@@ -5294,7 +5322,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         }
         queues = queues.filter((q) => q.length);
       }
-      return { accepted, searched };
+      return { accepted, searched, used, missing };
     }
 
     async function handleGenerateMusicRound() {
@@ -5342,10 +5370,12 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
       }
 
       try {
-        const excludeLabels = [
-          ...state.seenHistory.map((h) => h.label).filter((l) => l && l.startsWith("🎵")),
-          ...state.activeDeck.questions.filter((q) => q.type === "song_guess").map((q) => `🎵 ${q.title} — ${q.artist}`)
-        ];
+        const excludeLabels = promptExclusions(
+          state.seenHistory.map((h) => h.label).filter((l) => l && l.startsWith("🎵")),
+          state.activeDeck.questions.filter((q) => q.type === "song_guess").map((q) => `🎵 ${q.title} — ${q.artist}`),
+          300,
+          100
+        );
 
         const accepted = [];
         const rejected = [];
@@ -5354,78 +5384,83 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
         let attempts = 0;
         let checked = 0;
         let lastStatus = "";
-        const sourceCounts = { itunes: 0, deezer: 0 };
         const catalogue = byId("musicMethodSelect").value === "catalogue";
         let searched = 0;
+        let artistNote = "";
 
         if (catalogue) {
           const typedArtists = byId("musicArtistsInput").value.split(/[,;\n]/).map((a) => a.trim()).filter(Boolean);
           const built = await buildCatalogueRound({ apiKey, model, vibe, desired, typedArtists, feedback });
           searched = built.searched;
-          built.accepted.forEach((q) => {
-            accepted.push(q);
-            sourceCounts[q.audio && q.audio.source === "deezer" ? "deezer" : "itunes"]++;
-          });
+          accepted.push(...built.accepted);
+          const shown = [...new Set(built.accepted.map((q) => q.artist))].join(", ");
+          artistNote = shown ? ` Artists: ${shown}.` : "";
+          if (built.missing.length) artistNote += ` Not found on Deezer: ${built.missing.slice(0, 8).join(", ")}.`;
         }
 
-        while (!catalogue && accepted.length < desired && attempts < 3) {
-          attempts++;
-          const needed = desired - accepted.length;
-          const ask = Math.min(30, Math.ceil(needed * 1.6) + 1);
-          feedback("loading", `⏳ Asking Gemini for ${ask} song ideas (pass ${attempts}/3)...`);
+        let stoppedBy = "";
+        try {
+          while (!catalogue && accepted.length < desired && attempts < 3) {
+            attempts++;
+            const needed = desired - accepted.length;
+            const ask = Math.min(30, Math.ceil(needed * 1.6) + 1);
+            feedback("loading", `⏳ Asking Gemini for ${ask} song ideas (pass ${attempts}/3)...`);
 
-          const batch = await callGeminiGenerateSongs({
-            apiKey,
-            model,
-            vibe,
-            count: ask,
-            language: state.aiLanguage,
-            difficulty: state.aiDifficulty,
-            askMode: state.aiAskMode,
-            excludeLabels: [...excludeLabels, ...rejected]
-          });
+            const batch = await callGeminiGenerateSongs({
+              apiKey,
+              model,
+              vibe,
+              count: ask,
+              language: state.aiLanguage,
+              difficulty: state.aiDifficulty,
+              askMode: state.aiAskMode,
+              excludeLabels: [...excludeLabels, ...rejected]
+            });
 
-          for (let i = 0; i < batch.length && accepted.length < desired; i++) {
-            const raw = batch[i] || {};
-            const title = String(raw.title || "").trim();
-            const artist = String(raw.artist || "").trim();
-            if (!title || !artist) continue;
-            if (isDuplicateQuestion({ type: "song_guess", title, artist }, accepted)) {
-              rejected.push(`🎵 ${title} — ${artist}`); // otherwise Gemini may offer it again next pass
-              continue;
-            }
-
-            checked++;
-            feedback("loading", `🔎 Verifying song ${checked}… (${accepted.length}/${desired} ready)${lastStatus ? " · last: " + lastStatus : ""}`);
-            let audio = null;
-            try {
-              audio = await findItunesPreview(title, artist);
-              netFails = 0;
-            } catch (e) {
-              netFails++;
-              lastStatus = "❌ iTunes & Deezer unreachable";
-              if (netFails >= 3) {
-                throw new Error("Could not reach iTunes or Deezer 3 times in a row. Check your connection, Private Relay / VPN or content blockers, then try 'Test iTunes + Audio'.");
+            for (let i = 0; i < batch.length && accepted.length < desired; i++) {
+              const raw = batch[i] || {};
+              const title = String(raw.title || "").trim();
+              const artist = String(raw.artist || "").trim();
+              if (!title || !artist) continue;
+              if (isDuplicateQuestion({ type: "song_guess", title, artist }, accepted)) {
+                rejected.push(`🎵 ${title} — ${artist}`); // otherwise Gemini may offer it again next pass
+                continue;
               }
-              continue;
+
+              checked++;
+              feedback("loading", `🔎 Verifying song ${checked}… (${accepted.length}/${desired} ready)${lastStatus ? " · last: " + lastStatus : ""}`);
+              let audio = null;
+              try {
+                audio = await findSongPreview(title, artist);
+                netFails = 0;
+              } catch (e) {
+                netFails++;
+                lastStatus = "❌ Deezer unreachable";
+                if (netFails >= 3) {
+                  throw new Error("Could not reach Deezer 3 times in a row. Check your connection, Private Relay / VPN or content blockers, then try 'Test Deezer + Audio'.");
+                }
+                continue;
+              }
+              if (!audio) {
+                notFound++;
+                rejected.push(`🎵 ${title} — ${artist}`);
+                lastStatus = providerState.deezerError ? `⚠️ no clip (${providerState.deezerError})` : "⚠️ no clip found";
+                continue;
+              }
+              lastStatus = "✅ Deezer";
+              const q = normalizeQuestionItem({ ...raw, type: "song_guess", audio }, accepted.length);
+              if (q) accepted.push(q);
             }
-            if (!audio) {
-              notFound++;
-              rejected.push(`🎵 ${title} — ${artist}`);
-              lastStatus = providerState.deezerError ? `⚠️ no clip (${providerState.deezerError})` : "⚠️ no clip found";
-              continue;
-            }
-            const src = audio.source === "deezer" ? "deezer" : "itunes";
-            sourceCounts[src]++;
-            lastStatus = src === "deezer" ? "✅ Deezer" : "✅ iTunes";
-            const q = normalizeQuestionItem({ ...raw, type: "song_guess", audio }, accepted.length);
-            if (q) accepted.push(q);
           }
+        } catch (err) {
+          // One failed request must not throw away what is already finished.
+          if (!accepted.length) throw err;
+          stoppedBy = String((err && err.message) || err).slice(0, 90);
         }
 
         if (!accepted.length) {
-          if (catalogue) throw new Error("No new songs found in those catalogues. Name other artists or widen the topic.");
-          throw new Error("No songs with a playable iTunes clip could be verified. Try a different vibe.");
+          if (catalogue) throw new Error("No new songs found in those catalogues. Name other artists or widen the topic." + artistNote);
+          throw new Error("No songs with a playable Deezer clip could be verified. Try a different vibe.");
         }
 
         const targetTitle = addQuestionsToDecks(accepted, {
@@ -5433,21 +5468,24 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
           customSeriesName,
           fallbackTitle: `🎵 ${vibe.split(",")[0].trim().slice(0, 22)}`
         });
-        recordQuestionsInSeenHistory(accepted);
-        savePersistedData();
+        const saved = saveNewQuestions(accepted);
         if (state.mode === "host") broadcastSyncedGameState();
+        if (!saved) {
+          reportNotSaved(accepted.length, "musicGenerationStatus");
+          render();
+          return;
+        }
 
-        const via = [sourceCounts.itunes ? `${sourceCounts.itunes} via iTunes` : "", sourceCounts.deezer ? `${sourceCounts.deezer} via Deezer` : ""]
-          .filter(Boolean)
-          .join(", ");
         const short =
           accepted.length >= desired
             ? ""
+            : stoppedBy
+            ? ` Wanted ${desired}.`
             : catalogue
             ? ` Wanted ${desired}; only that many new songs in ${searched} catalogue(s).`
             : ` Wanted ${desired}; ${notFound} suggestion(s) had no playable clip.`;
-        const dzNote = providerState.deezerError ? ` (${providerState.deezerError})` : "";
-        feedback("success", `✅ Added ${accepted.length} verified song question(s) to "${targetTitle}" — ${via}.${short}${dzNote}`);
+        const dzNote = (providerState.deezerError ? ` (${providerState.deezerError})` : "") + artistNote + (stoppedBy ? ` Stopped early after an error (${stoppedBy}).` : "");
+        feedback("success", `✅ Added ${accepted.length} verified song question(s) to "${targetTitle}" from Deezer.${short}${dzNote}`);
         showToast(`🎵 Music round ready: ${accepted.length} songs!`);
         render();
       } catch (err) {
@@ -5464,47 +5502,26 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
       }
     }
 
-    async function testItunesAndAudio() {
+    async function testDeezerAndAudio() {
       const feedback = (kind, msg) => setAiGenerationFeedback(kind, msg, "musicGenerationStatus");
       resetProviderState();
       const report = [];
       let url = "";
-      let label = "";
+      const label = "Deezer";
 
-      feedback("loading", "⏳ Trying iTunes...");
+      feedback("loading", "⏳ Trying Deezer...");
       try {
-        const results = await itunesSearchWithRetry("Mr. Brightside The Killers", "US");
-        const hit = results.find((r) => r.previewUrl);
-        if (hit) {
-          url = String(hit.previewUrl).replace(/^http:/, "https:");
-          label = `iTunes via ${lastItunesTransport}`;
-        } else {
-          report.push("iTunes answered but had no preview");
-        }
+        const hit = (await deezerSearch("Mr. Brightside", "The Killers")).find((r) => r.previewUrl);
+        if (hit) url = hit.previewUrl;
+        else report.push("Deezer answered but had no preview");
       } catch (e) {
-        report.push(e && e.message ? e.message : "iTunes failed");
-      }
-
-      if (!url) {
-        feedback("loading", "⏳ iTunes failed — trying Deezer...");
-        try {
-          const results = await deezerSearch("Mr. Brightside", "The Killers");
-          const hit = results.find((r) => r.previewUrl);
-          if (hit) {
-            url = hit.previewUrl;
-            label = "Deezer (fallback)";
-          } else {
-            report.push("Deezer answered but had no preview");
-          }
-        } catch (e) {
-          report.push("Deezer: " + (e && e.message ? e.message : "failed"));
-        }
+        report.push(e && e.message ? e.message : "Deezer failed");
       }
 
       if (!url) {
         feedback(
           "error",
-          "❌ Neither iTunes nor Deezer could be reached. " + report.join(" | ") + " — " + describePageContext() +
+          "❌ Deezer could not be reached. " + report.join(" | ") + " — " + describePageContext() +
             ". If this page is open inside an app preview, open it in a normal browser tab (Safari/Chrome) instead."
         );
         return;
@@ -5516,7 +5533,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
       await sleep(2000);
       const el = getQuizAudioEl();
       if (el && !el.paused && !audioState.error) {
-        feedback("success", `✅ All good — ${label}, and audio is playing.` + (report.length ? ` (First try: ${report.join(" | ")})` : ""));
+        feedback("success", `✅ All good — ${label}, and audio is playing.`);
       } else if (audioState.error) {
         feedback("error", `⚠️ ${label} works, but the clip failed to load (network / content blocker?).`);
       } else {
@@ -6060,11 +6077,19 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
 
     // A Gemini request cut off by a locked screen or a network change is sent again (3 tries).
     async function geminiFetch(endpoint, options) {
+      let busy = 0;
       for (let attempt = 1; ; attempt++) {
         await whenVisible();
         try {
           const response = await fetch(endpoint, options);
           const body = await response.text(); // the connection can also drop while the answer downloads
+          if ((response.status === 429 || response.status === 503 || response.status === 500) && busy < 2) {
+            busy++;
+            attempt--;
+            showToast("⏳ Gemini is busy, trying again…", 3000);
+            await sleep(busy * 4000);
+            continue;
+          }
           return { ok: response.ok, status: response.status, text: async () => body, json: async () => JSON.parse(body) };
         } catch (e) {
           if (attempt >= 3) throw e;
@@ -6126,7 +6151,7 @@ Output ONLY a valid JSON array with no extra text, using exactly this schema:
 
     function buildPictureExclusion(excludeLabels) {
       return excludeLabels && excludeLabels.length
-        ? `\nDo NOT use any of these again:\n- ${excludeLabels.slice(-300).join("\n- ")}`
+        ? `\nDo NOT use any of these again:\n- ${excludeLabels.join("\n- ")}`
         : "";
     }
 
@@ -6314,12 +6339,14 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
       try {
         const labelPrefix = kind === "movie" ? "🎬" : kind === "city" ? "🏙️" : "🌿";
-        const excludeLabels = [
-          ...state.seenHistory.map((h) => h.label).filter((l) => l && l.startsWith(labelPrefix)),
-          ...state.activeDeck.questions
+        const excludeLabels = promptExclusions(
+          state.seenHistory.map((h) => h.label).filter((l) => l && l.startsWith(labelPrefix)),
+          state.activeDeck.questions
             .filter((q) => q.type === "image_guess" && q.kind === kind)
-            .map((q) => `${labelPrefix} ${q.options[q.correct]}`)
-        ];
+            .map((q) => `${labelPrefix} ${q.options[q.correct]}`),
+          300,
+          100
+        );
 
         const accepted = [];
         const rejected = [];
@@ -6333,137 +6360,144 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         const usedSources = new Set();
         const sourceName = kind === "movie" ? "TMDB" : kind === "city" ? "Wikipedia/Commons" : "iNaturalist/Wikipedia";
 
-        while (accepted.length < desired && attempts < (kind === "nature" ? 5 : 3)) {
-          attempts++;
-          const needed = desired - accepted.length;
-          const ask = Math.min(30, Math.ceil(needed * (kind === "nature" ? 2.2 : 1.7)) + 1);
-          feedback("loading", `⏳ Asking Gemini for ${ask} ideas (pass ${attempts}/3)...`);
+        let stoppedBy = "";
+        try {
+          while (accepted.length < desired && attempts < (kind === "nature" ? 5 : 3)) {
+            attempts++;
+            const needed = desired - accepted.length;
+            const ask = Math.min(30, Math.ceil(needed * (kind === "nature" ? 2.2 : 1.7)) + 1);
+            feedback("loading", `⏳ Asking Gemini for ${ask} ideas (pass ${attempts}/3)...`);
 
-          const promptArgs = { count: ask, vibe, language: state.aiLanguage, difficulty: state.aiDifficulty, excludeLabels: [...excludeLabels, ...rejected] };
-          const batch = await geminiJsonArray({
-            apiKey,
-            model,
-            prompt: kind === "movie" ? buildMoviePrompt(promptArgs) : kind === "city" ? buildCityPrompt(promptArgs) : buildNaturePrompt(promptArgs)
-          });
-          totalIdeas += batch.length;
+            const promptArgs = { count: ask, vibe, language: state.aiLanguage, difficulty: state.aiDifficulty, excludeLabels: [...excludeLabels, ...rejected] };
+            const batch = await geminiJsonArray({
+              apiKey,
+              model,
+              prompt: kind === "movie" ? buildMoviePrompt(promptArgs) : kind === "city" ? buildCityPrompt(promptArgs) : buildNaturePrompt(promptArgs)
+            });
+            totalIdeas += batch.length;
 
-          for (let i = 0; i < batch.length && accepted.length < desired; i++) {
-            const raw = batch[i] || {};
-            let answerLabel = "";
-            let lookup = null;
-            const alt = (
-              kind === "movie"
-                ? [raw.title && raw.year ? `${raw.title} (${raw.year})` : raw.title]
-                : kind === "city"
-                ? [raw.cityEnglish]
-                : [raw.scientificName, raw.englishName]
-            ).map((a) => String(a || "").trim()).filter(Boolean);
+            for (let i = 0; i < batch.length && accepted.length < desired; i++) {
+              const raw = batch[i] || {};
+              let answerLabel = "";
+              let lookup = null;
+              const alt = (
+                kind === "movie"
+                  ? [raw.title && raw.year ? `${raw.title} (${raw.year})` : raw.title]
+                  : kind === "city"
+                  ? [raw.cityEnglish]
+                  : [raw.scientificName, raw.englishName]
+              ).map((a) => String(a || "").trim()).filter(Boolean);
 
-            if (kind === "movie") {
-              const title = String(raw.title || "").trim();
-              const year = Number(raw.year);
-              if (!title) continue;
-              answerLabel = String(raw.label || "").trim() || (Number.isFinite(year) ? `${title} (${year})` : title);
-              lookup = () => findMovieScene(tmdbKey, title, Number.isFinite(year) ? year : 0);
-            } else if (kind === "city") {
-              const cityEn = String(raw.cityEnglish || raw.city || "").trim();
-              const landmark = String(raw.landmarkArticle || raw.landmark || "").trim();
-              if (!cityEn) continue;
-              answerLabel = String(raw.label || "").trim() || [raw.city || cityEn, raw.country].filter(Boolean).join(", ");
-              lookup = () => findCityPhoto(landmark, cityEn);
-            } else {
-              const sci = String(raw.scientificName || "").trim();
-              const eng = String(raw.englishName || "").trim();
-              if (!sci && !eng) continue;
-              answerLabel = String(raw.label || "").trim() || eng || sci;
-              const wikiOnly = raw.wikipediaOnly === true || raw.breed === true;
-              lookup = wikiOnly
-                ? async () => {
-                    const r = await findWikipediaPhoto(eng || sci, sci && eng ? sci : "", true);
-                    return r ? { ...r, via: "Wikipedia" } : null;
-                  }
-                : () => findNaturePhoto(sci, eng);
-            }
-
-            if (isDuplicateQuestion({ type: "image_guess", kind, options: [answerLabel], correct: 0, alt }, accepted)) {
-              diagNote("already used earlier");
-              rejected.push(`${labelPrefix} ${answerLabel}`); // tell Gemini not to suggest it again in the next pass
-              continue;
-            }
-
-            checked++;
-            feedback("loading", `🔎 Finding picture ${checked}… (${accepted.length}/${desired} ready)${lastStatus ? " · last: " + lastStatus : ""}`);
-
-            let media = null;
-            try {
-              media = await lookup();
-              netFails = 0;
-            } catch (e) {
-              if (e instanceof TmdbKeyError) throw e;
-              netFails++;
-              lastStatus = `❌ ${sourceName} unreachable`;
-              if (netFails >= 3) {
-                throw new Error(`Could not reach ${sourceName} 3 times in a row. Check your connection, VPN or content blockers, then try 'Test pictures'.`);
-              }
-              continue;
-            }
-            if (!media) {
-              noPicture++;
-              rejected.push(`${labelPrefix} ${answerLabel}`);
-              lastStatus = "⚠️ no suitable picture";
-              continue;
-            }
-
-            let distractors = cleanDistractors(raw.distractors, answerLabel);
-            if (kind === "nature" && !/^spicy|hard/i.test(String(state.aiDifficulty || ""))) {
-              // A wrong option ending in the same word as the answer ("Black fox" for "Red fox") is too similar.
-              // Gemini offers 5 candidates: use the distinct ones first. Easy insists on 3 distinct options,
-              // Medium fills up with similar ones when it has to, so rounds are not starved of questions.
-              const head = nameHeadWord(answerLabel);
-              const same = head.length > 2 ? distractors.filter((d) => nameHeadWord(d) === head) : [];
-              const distinct = distractors.filter((d) => !same.includes(d));
-              if (/^easy/i.test(String(state.aiDifficulty || ""))) {
-                if (distinct.length < 3) {
-                  diagNote("wrong answers too similar");
-                  lastStatus = "⚠️ wrong answers too similar";
-                  rejected.push(`${labelPrefix} ${answerLabel}`);
-                  continue;
-                }
-                distractors = distinct;
+              if (kind === "movie") {
+                const title = String(raw.title || "").trim();
+                const year = Number(raw.year);
+                if (!title) continue;
+                answerLabel = String(raw.label || "").trim() || (Number.isFinite(year) ? `${title} (${year})` : title);
+                lookup = () => findMovieScene(tmdbKey, title, Number.isFinite(year) ? year : 0);
+              } else if (kind === "city") {
+                const cityEn = String(raw.cityEnglish || raw.city || "").trim();
+                const landmark = String(raw.landmarkArticle || raw.landmark || "").trim();
+                if (!cityEn) continue;
+                answerLabel = String(raw.label || "").trim() || [raw.city || cityEn, raw.country].filter(Boolean).join(", ");
+                lookup = () => findCityPhoto(landmark, cityEn);
               } else {
-                distractors = [...distinct, ...same];
+                const sci = String(raw.scientificName || "").trim();
+                const eng = String(raw.englishName || "").trim();
+                if (!sci && !eng) continue;
+                answerLabel = String(raw.label || "").trim() || eng || sci;
+                const wikiOnly = raw.wikipediaOnly === true || raw.breed === true;
+                lookup = wikiOnly
+                  ? async () => {
+                      const r = await findWikipediaPhoto(eng || sci, sci && eng ? sci : "", true);
+                      return r ? { ...r, via: "Wikipedia" } : null;
+                    }
+                  : () => findNaturePhoto(sci, eng);
               }
-            }
-            if (kind === "movie" && distractors.length < 3 && media.tmdbId) {
-              const have = new Set([answerLabel.toLowerCase(), ...distractors.map((d) => d.toLowerCase())]);
-              const extra = await tmdbRecommendationLabels(tmdbKey, media.tmdbId, have);
-              distractors = [...distractors, ...extra].slice(0, 3);
-            }
-            if (distractors.length < 2) {
-              diagNote("not enough wrong answers");
-              lastStatus = "⚠️ not enough wrong answers";
-              rejected.push(`${labelPrefix} ${answerLabel}`);
-              continue;
-            }
 
-            lastStatus = `✅ ${media.via || sourceName}`;
-            usedSources.add(media.via || sourceName);
-            const q = normalizeQuestionItem(
-              {
-                type: "image_guess",
-                kind,
-                category: kind === "movie" ? "Movies · Scene" : kind === "city" ? "Geography · City" : raw.kind === "animal" ? "Nature · Animal" : "Nature · Plant",
-                answer: answerLabel,
-                alt,
-                distractors: distractors.slice(0, 3),
-                image: media.image,
-                note: raw.note
-              },
-              accepted.length
-            );
-            if (q) accepted.push(q);
-            else diagNote("invalid question");
+              if (isDuplicateQuestion({ type: "image_guess", kind, options: [answerLabel], correct: 0, alt }, accepted)) {
+                diagNote("already used earlier");
+                rejected.push(`${labelPrefix} ${answerLabel}`); // tell Gemini not to suggest it again in the next pass
+                continue;
+              }
+
+              checked++;
+              feedback("loading", `🔎 Finding picture ${checked}… (${accepted.length}/${desired} ready)${lastStatus ? " · last: " + lastStatus : ""}`);
+
+              let media = null;
+              try {
+                media = await lookup();
+                netFails = 0;
+              } catch (e) {
+                if (e instanceof TmdbKeyError) throw e;
+                netFails++;
+                lastStatus = `❌ ${sourceName} unreachable`;
+                if (netFails >= 3) {
+                  throw new Error(`Could not reach ${sourceName} 3 times in a row. Check your connection, VPN or content blockers, then try 'Test pictures'.`);
+                }
+                continue;
+              }
+              if (!media) {
+                noPicture++;
+                rejected.push(`${labelPrefix} ${answerLabel}`);
+                lastStatus = "⚠️ no suitable picture";
+                continue;
+              }
+
+              let distractors = cleanDistractors(raw.distractors, answerLabel);
+              if (kind === "nature" && !/^spicy|hard/i.test(String(state.aiDifficulty || ""))) {
+                // A wrong option ending in the same word as the answer ("Black fox" for "Red fox") is too similar.
+                // Gemini offers 5 candidates: use the distinct ones first. Easy insists on 3 distinct options,
+                // Medium fills up with similar ones when it has to, so rounds are not starved of questions.
+                const head = nameHeadWord(answerLabel);
+                const same = head.length > 2 ? distractors.filter((d) => nameHeadWord(d) === head) : [];
+                const distinct = distractors.filter((d) => !same.includes(d));
+                if (/^easy/i.test(String(state.aiDifficulty || ""))) {
+                  if (distinct.length < 3) {
+                    diagNote("wrong answers too similar");
+                    lastStatus = "⚠️ wrong answers too similar";
+                    rejected.push(`${labelPrefix} ${answerLabel}`);
+                    continue;
+                  }
+                  distractors = distinct;
+                } else {
+                  distractors = [...distinct, ...same];
+                }
+              }
+              if (kind === "movie" && distractors.length < 3 && media.tmdbId) {
+                const have = new Set([answerLabel.toLowerCase(), ...distractors.map((d) => d.toLowerCase())]);
+                const extra = await tmdbRecommendationLabels(tmdbKey, media.tmdbId, have);
+                distractors = [...distractors, ...extra].slice(0, 3);
+              }
+              if (distractors.length < 2) {
+                diagNote("not enough wrong answers");
+                lastStatus = "⚠️ not enough wrong answers";
+                rejected.push(`${labelPrefix} ${answerLabel}`);
+                continue;
+              }
+
+              lastStatus = `✅ ${media.via || sourceName}`;
+              usedSources.add(media.via || sourceName);
+              const q = normalizeQuestionItem(
+                {
+                  type: "image_guess",
+                  kind,
+                  category: kind === "movie" ? "Movies · Scene" : kind === "city" ? "Geography · City" : raw.kind === "animal" ? "Nature · Animal" : "Nature · Plant",
+                  answer: answerLabel,
+                  alt,
+                  distractors: distractors.slice(0, 3),
+                  image: media.image,
+                  note: raw.note
+                },
+                accepted.length
+              );
+              if (q) accepted.push(q);
+              else diagNote("invalid question");
+            }
           }
+        } catch (err) {
+          // One failed request must not throw away what is already finished.
+          if (!accepted.length) throw err;
+          stoppedBy = String((err && err.message) || err).slice(0, 90);
         }
 
         if (!accepted.length) {
@@ -6476,17 +6510,23 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
           customSeriesName,
           fallbackTitle: `${labelPrefix} ${vibe.split(",")[0].trim().slice(0, 22)}`
         });
-        recordQuestionsInSeenHistory(accepted);
-        savePersistedData();
+        const saved = saveNewQuestions(accepted);
         if (state.mode === "host") broadcastSyncedGameState();
+        if (!saved) {
+          reportNotSaved(accepted.length, "picGenerationStatus");
+          render();
+          return;
+        }
 
         const reasons = Object.entries(picDiag).map(([k, v]) => `${k} ×${v}`).join(", ");
         const short =
-          accepted.length < desired
+          accepted.length < desired && stoppedBy
+            ? ` Wanted ${desired}.`
+            : accepted.length < desired
             ? ` Wanted ${desired}; Gemini suggested ${totalIdeas} ideas and ${totalIdeas - accepted.length} were skipped${reasons ? " (" + reasons + ")" : ""}.` +
               ((picDiag["already used earlier"] || 0) >= 2 ? " Tip: tap Clear History below to allow subjects you have used before." : "")
             : "";
-        feedback("success", `✅ Added ${accepted.length} picture question(s) to "${targetTitle}" via ${[...usedSources].join(" + ") || sourceName}.${short}`);
+        feedback("success", `✅ Added ${accepted.length} picture question(s) to "${targetTitle}" via ${[...usedSources].join(" + ") || sourceName}.${short}${stoppedBy ? ` Stopped early after an error (${stoppedBy}).` : ""}`);
         showToast(`🖼️ Picture round ready: ${accepted.length} questions!`);
         render();
       } catch (err) {
@@ -6654,7 +6694,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       const dock = byId("chatDock");
       if (!dock) return;
       const open = chatAvailable();
-      const asking = state.mode !== "setup" && state.game.phase === "question";
+      const asking = state.mode !== "setup" && state.game.phase === "question" && !isGuestLinkDown();
       // During a question the reactions sit behind the 😀 button so the answers get the whole screen.
       dock.classList.toggle("hidden", !open || asking);
       const reactBtn = byId("qReactBtn");
@@ -6839,10 +6879,27 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         if (msg.type === "JOIN") {
           const guestName = String(msg.name || "Player 2").trim().slice(0, 18) || "Player 2";
           const guestAvatar = normalizeAvatarConfig(msg.avatar);
-          const existing = state.hostEngine.roster[conn.peer];
+          // A player who comes back (reload, lost signal) has a new connection ID but keeps their score.
+          const clientId = String(msg.clientId || "").slice(0, 40);
+          const roster = state.hostEngine.roster;
+          const oldId = Object.keys(roster).find((id) => {
+            const p = roster[id];
+            if (p.isHost || id === conn.peer) return false;
+            const sameName = p.name.toLowerCase() === guestName.toLowerCase();
+            if (clientId && p.clientId === clientId) return !p.connected || sameName;
+            return !p.connected && sameName;
+          });
+          const existing = roster[oldId || conn.peer];
+          if (oldId) {
+            const oldConn = state.hostEngine.connections[oldId];
+            delete state.hostEngine.connections[oldId];
+            delete roster[oldId];
+            try { if (oldConn) oldConn.close(); } catch (e) {}
+          }
 
-          state.hostEngine.roster[conn.peer] = {
+          roster[conn.peer] = {
             id: conn.peer,
+            clientId,
             name: guestName,
             avatar: guestAvatar,
             isHost: false,
@@ -6851,12 +6908,12 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             streak: existing ? existing.streak : 0,
             correctCount: existing ? existing.correctCount : 0,
             totalResponseMs: existing ? existing.totalResponseMs : 0,
-            currentSubmission: null,
-            answerTimeMs: null
+            currentSubmission: existing ? existing.currentSubmission : null,
+            answerTimeMs: existing ? existing.answerTimeMs : null
           };
 
           playTone(780, 0.1, "triangle", 0.06);
-          showToast(`🌿 ${guestName} entered the arena!`);
+          showToast(existing ? `🌿 ${guestName} is back!` : `🌿 ${guestName} entered the arena!`);
 
           sendToGuest(conn.peer, {
             type: "ASSIGN_ID",
@@ -6972,8 +7029,9 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       if (state.preparingMatch) return;
 
       state.preparingMatch = true;
+      let ready;
       try {
-        const ready = await ensureSongPreviews();
+        ready = await ensureSongPreviews();
         if (!ready) return;
       } finally {
         state.preparingMatch = false;
@@ -6994,7 +7052,11 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       });
 
       state.lastMatchDeckKey = getActiveDeckKey();
+      // A fixed copy: generating or editing quizzes during the match cannot change it.
+      state.hostEngine.matchQuestions = ready.playable.slice();
+      state.hostEngine.matchTitle = state.activeDeck.title;
       hostStartQuestion(0);
+      if (ready.skipped) showToast(`🎵 ${ready.skipped} song(s) without a clip are skipped this time.`, 3000);
     }
 
     function initializeLocalDraftForQuestion() {
@@ -7011,12 +7073,16 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       }
     }
 
+    function matchQuestions() {
+      return state.hostEngine.matchQuestions || state.activeDeck.questions;
+    }
+
     function hostStartQuestion(index) {
       clearInterval(state.hostEngine.qTimerInterval);
       clearInterval(state.hostEngine.revealInterval);
       clearTimeout(state.hostEngine.revealTimeout);
 
-      const rawQ = state.activeDeck.questions[index];
+      const rawQ = matchQuestions()[index];
       // Shuffled once here; the reveal must score against this same copy.
       const q = shuffleChoiceOptions(normalizeQuestionItem(rawQ, index) || rawQ);
       state.hostEngine.currentQuestion = q;
@@ -7035,7 +7101,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       state.hostEngine.questionStartTime = Date.now();
       state.game.phase = "question";
       state.game.qIndex = index;
-      state.game.totalQuestions = state.activeDeck.questions.length;
+      state.game.totalQuestions = matchQuestions().length;
       state.game.qType = q.type || "multiple_choice";
       state.game.category = q.category;
       state.game.questionText = q.question;
@@ -7064,31 +7130,40 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       broadcastSyncedGameState();
       render();
 
-      state.hostEngine.qTimerInterval = setInterval(() => {
-        if (state.game.phase !== "question") {
-          clearInterval(state.hostEngine.qTimerInterval);
-          return;
-        }
-        state.game.timeLeft = Math.max(0, state.game.timeLeft - 1);
-        if (state.game.timeLeft <= 4 && state.game.timeLeft > 0) {
-          playTone(760, 0.05, "triangle", 0.04);
-        }
-        updateLiveTimerBarDom();
+      state.hostEngine.deadline = state.hostEngine.questionStartTime + roundDuration * 1000;
+      state.hostEngine.qTimerInterval = setInterval(tickQuestionClock, 250);
+    }
 
-        if (state.game.timeLeft <= 0) {
-          clearInterval(state.hostEngine.qTimerInterval);
-          hostTriggerAutoReveal();
-        }
-      }, 1000);
+    // Time left comes from a fixed deadline, so a locked or busy phone cannot stretch the question.
+    function tickQuestionClock() {
+      if (state.mode === "setup" || state.game.phase !== "question") return;
+      const isHost = state.mode === "host";
+      const deadline = isHost ? state.hostEngine.deadline : state.guestClient.deadline;
+      if (!deadline) return;
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      if (left !== state.game.timeLeft) {
+        state.game.timeLeft = left;
+        if (isHost && left <= 4 && left > 0) playTone(760, 0.05, "triangle", 0.04);
+        updateLiveTimerBarDom();
+      }
+      if (isHost && left <= 0) {
+        clearInterval(state.hostEngine.qTimerInterval);
+        hostTriggerAutoReveal();
+      }
     }
 
     function recordAuthoritativeSubmission(playerId, payload) {
       if (state.game.phase !== "question") return;
       const player = state.hostEngine.roster[playerId];
       if (!player || player.currentSubmission !== null) return;
+      // Guests stop themselves at their own deadline; the host's own taps are checked here.
+      if (playerId === state.game.myPlayerId && Date.now() > state.hostEngine.deadline) {
+        tickQuestionClock();
+        return;
+      }
 
       player.currentSubmission = payload;
-      player.answerTimeMs = Math.max(100, Date.now() - state.hostEngine.questionStartTime);
+      player.answerTimeMs = Math.max(100, Math.min(Date.now() - state.hostEngine.questionStartTime, state.game.duration * 1000));
 
       playTone(620, 0.08, "sine", 0.05);
       broadcastSyncedGameState();
@@ -7176,7 +7251,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             ? { text: q.image.credit || "", source: q.image.source || "", kind: q.kind || "" }
             : null,
         prefetchImage: (() => {
-          const nextRaw = state.activeDeck.questions[state.game.qIndex + 1];
+          const nextRaw = matchQuestions()[state.game.qIndex + 1];
           const nextQ = nextRaw ? normalizeQuestionItem(nextRaw) : null;
           return nextQ && nextQ.type === "image_guess" && nextQ.image && isSafeImageUrl(nextQ.image.url)
             ? nextQ.image.url
@@ -7214,7 +7289,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       clearInterval(state.hostEngine.revealInterval);
       clearTimeout(state.hostEngine.revealTimeout);
       const nextIdx = state.game.qIndex + 1;
-      if (nextIdx < state.activeDeck.questions.length) {
+      if (nextIdx < matchQuestions().length) {
         hostStartQuestion(nextIdx);
       } else {
         hostFinishPodium();
@@ -7254,7 +7329,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       state.matchHistory.unshift({
         id: "m-" + Date.now(),
         playedAt: new Date().toLocaleDateString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
-        deckTitle: state.activeDeck.title || "Custom Quiz",
+        deckTitle: state.hostEngine.matchTitle || "Custom Quiz",
         winner: winnerName,
         players: ranked.map((p) => ({ name: p.name, score: p.score }))
       });
@@ -7292,6 +7367,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
       cleanupConnections();
       state.mode = "guest";
+      state.game.phase = "lobby"; // the host's next update puts us back on the right screen
       state.roomCode = cleanCode;
       state.guestClient.connecting = true;
       state.guestClient.errorMsg = "";
@@ -7366,6 +7442,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
           conn.send({
             type: "JOIN",
+            clientId: getClientId(),
             name: state.nickname,
             avatar: normalizeAvatarConfig(state.avatarConfig)
           });
@@ -7385,13 +7462,8 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
         conn.on("close", () => {
           clearTimeout(timeoutHandle);
-          clearInterval(state.guestClient.localTimerInterval);
-          clearInterval(state.guestClient.localRevealInterval);
-          setConnIndicator("Disconnected", "error");
-          showToast("Host disconnected from the room.");
-          state.guestClient.connecting = false;
-          state.guestClient.errorMsg = "Disconnected from host. Tap Reconnect below to rejoin.";
-          render();
+          if (state.guestClient.conn !== conn) return; // an older connection we already replaced or left
+          markGuestLinkLost();
         });
       });
 
@@ -7399,7 +7471,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       state.peer.on("error", (err) => {
         // Already talking to the host directly: losing the room server does not matter.
         const linked = state.guestClient.conn && state.guestClient.conn.open;
-        if (linked && RECOVERABLE_PEER_ERRORS.includes(err.type)) return;
+        if (linked) return;
         clearTimeout(timeoutHandle);
         state.guestClient.connecting = false;
         setConnIndicator("Error", "error");
@@ -7409,6 +7481,34 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             : `Connection error (${err.type}). Please try again.`;
         render();
       });
+    }
+
+    // Identifies this phone to the host, so rejoining gets the same seat and score.
+    let fallbackClientId = "";
+    function getClientId() {
+      const make = () => "c" + Math.random().toString(36).slice(2, 12);
+      try {
+        let id = localStorage.getItem("bfa_client_id");
+        if (!id) localStorage.setItem("bfa_client_id", (id = make()));
+        return id;
+      } catch (e) {
+        return fallbackClientId || (fallbackClientId = make());
+      }
+    }
+
+    function isGuestLinkDown() {
+      return state.mode === "guest" && !!(state.guestClient.connecting || state.guestClient.errorMsg);
+    }
+
+    function markGuestLinkLost() {
+      clearInterval(state.guestClient.localTimerInterval);
+      clearInterval(state.guestClient.localRevealInterval);
+      stopQuestionAudio();
+      setConnIndicator("Disconnected", "error");
+      showToast("📶 Connection to the host was lost.");
+      state.guestClient.connecting = false;
+      state.guestClient.errorMsg = "Disconnected from the host. Tap Reconnect below to rejoin, your score is kept.";
+      render();
     }
 
     function applySyncedGameStateOnGuest(incoming) {
@@ -7468,14 +7568,20 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         playTone(660, 0.1, "triangle", 0.06);
 
         clearInterval(state.guestClient.localTimerInterval);
-        state.guestClient.localTimerInterval = setInterval(() => {
-          if (state.game.phase !== "question") {
-            clearInterval(state.guestClient.localTimerInterval);
-            return;
-          }
-          state.game.timeLeft = Math.max(0, state.game.timeLeft - 1);
-          updateLiveTimerBarDom();
-        }, 1000);
+        state.guestClient.deadline = Date.now() + incoming.timeLeft * 1000;
+        state.guestClient.localTimerInterval = setInterval(tickQuestionClock, 250);
+      }
+
+      if (incoming.phase === "question") {
+        // A late update may only shorten the time, never add to it.
+        state.guestClient.deadline = Math.min(state.guestClient.deadline, Date.now() + incoming.timeLeft * 1000);
+        state.game.timeLeft = Math.max(0, Math.ceil((state.guestClient.deadline - Date.now()) / 1000));
+        const me = state.game.players.find((p) => p.id === state.game.myPlayerId);
+        if (me && me.locked && !state.game.hasLockedAnswer) {
+          // Rejoined after answering: the host already has it.
+          state.game.hasLockedAnswer = true;
+          state.game.myLockedSummary = "";
+        }
       }
 
       if (incoming.phase === "reveal" && prevPhase !== "reveal") {
@@ -7490,12 +7596,13 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         clearInterval(state.guestClient.localRevealInterval);
         const startLocalReveal = Date.now();
         const totalRevealSecs = state.game.revealDuration || DEFAULT_REVEAL_SECONDS;
+        const revealLeft = typeof incoming.revealCountdown === "number" ? incoming.revealCountdown : totalRevealSecs;
         state.guestClient.localRevealInterval = setInterval(() => {
           if (state.game.phase !== "reveal") {
             clearInterval(state.guestClient.localRevealInterval);
             return;
           }
-          const rem = Math.max(0, totalRevealSecs - (Date.now() - startLocalReveal) / 1000);
+          const rem = Math.max(0, revealLeft - (Date.now() - startLocalReveal) / 1000);
           updateRevealCountdownDom(rem, totalRevealSecs);
         }, 100);
       }
@@ -7525,16 +7632,25 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       state.game.hasLockedAnswer = true;
       state.game.myLockedSummary = summaryText;
 
+      if (state.mode === "guest") {
+        const conn = state.guestClient.conn;
+        const late = state.guestClient.deadline && Date.now() > state.guestClient.deadline;
+        let sent = false;
+        if (!late && conn && conn.open) {
+          try { conn.send({ type: "SUBMIT_ANSWER", payload }); sent = true; } catch (e) {}
+        }
+        if (!sent) {
+          state.game.hasLockedAnswer = false;
+          if (late) showToast("⏱️ Time is up.");
+          else markGuestLinkLost();
+          return;
+        }
+      }
+
       if (state.mode === "host") {
         recordAuthoritativeSubmission(state.game.myPlayerId, payload);
       } else if (state.mode === "guest") {
         playTone(620, 0.08, "sine", 0.05);
-        if (state.guestClient.conn && state.guestClient.conn.open) {
-          state.guestClient.conn.send({
-            type: "SUBMIT_ANSWER",
-            payload
-          });
-        }
         render();
       }
     }
@@ -8698,11 +8814,13 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       let inputArea = "";
 
       if (g.hasLockedAnswer) {
+        const me = players.find((p) => p.id === g.myPlayerId);
+        const confirmed = state.mode !== "guest" || !!(me && me.locked);
         inputArea = `
           <div class="q-answers justify-center">
             <div class="p-5 rounded-3xl th-inset border border-emerald-400/50 text-center space-y-2 animate-pop">
               <div class="text-3xl">🔒</div>
-              <div class="text-sm font-black th-text-accent">Answer Locked In!</div>
+              <div class="text-sm font-black th-text-accent">${confirmed ? "Answer Locked In!" : "Sending your answer…"}</div>
               <div class="text-xs font-bold th-text-main break-words">${escapeHtml(g.myLockedSummary || "")}</div>
               <div class="text-[11px] th-text-muted pt-1">
                 Waiting for everyone else (${lockedCount}/${players.length} locked)...
@@ -8979,7 +9097,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
     let lastRenderKey = "";
     function getRenderKey() {
       const g = state.game;
-      return [state.mode, g.phase, g.qIndex, g.qType, g.hasLockedAnswer ? 1 : 0].join("|");
+      return [state.mode, g.phase, g.qIndex, g.qType, g.hasLockedAnswer ? 1 : 0, isGuestLinkDown() ? 1 : 0].join("|");
     }
 
     // While a question is open and you have not answered yet, other players' lock-ins only update the chips row
@@ -8998,7 +9116,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
 
     function shouldPatchInsteadOfRender() {
       if (state.mode === "setup" || state.game.phase !== "question" || state.game.hasLockedAnswer) return false;
-      if (!document.getElementById("playerLockChips")) return false;
+      if (isGuestLinkDown() || !document.getElementById("playerLockChips")) return false;
       if (!syncRenderActive) return false;
       return lastRenderKey === getRenderKey();
     }
@@ -9016,7 +9134,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         updateChatDock();
         return;
       }
-      const asking = state.mode !== "setup" && state.game.phase === "question";
+      const asking = state.mode !== "setup" && state.game.phase === "question" && !isGuestLinkDown();
       const newScreen = lastRenderKey !== getRenderKey();
       document.body.classList.toggle("in-q", asking);
       renderCore();
@@ -9044,14 +9162,19 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
       }
 
       const phase = state.game.phase;
-      if (phase === "lobby") {
+      if (isGuestLinkDown() && phase !== "podium") {
+        mainEl.innerHTML = renderRoomLobby();
+      } else if (phase === "lobby") {
         mainEl.innerHTML = renderRoomLobby();
       } else if (phase === "question") {
         mainEl.innerHTML = renderActiveQuestionScreen();
       } else if (phase === "reveal") {
         mainEl.innerHTML = renderAutoRevealScreen();
       } else {
-        mainEl.innerHTML = renderFinalPodiumScreen();
+        const rejoin = isGuestLinkDown()
+          ? `<button type="button" data-action="join-room" class="w-full mb-3 py-3.5 rounded-2xl th-btn-gold font-black text-sm cursor-pointer">Connection lost · Reconnect ↻</button>`
+          : "";
+        mainEl.innerHTML = rejoin + renderFinalPodiumScreen();
       }
     }
 
@@ -9393,8 +9516,8 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
             handleGenerateMusicRound();
             syncWakeLock();
             break;
-          case "test-itunes":
-            testItunesAndAudio();
+          case "test-deezer":
+            testDeezerAndAudio();
             break;
           case "set-music-mode": {
             const mode = target.getAttribute("data-mode");
@@ -9508,6 +9631,7 @@ Output ONLY a valid JSON array with no extra text, exactly in this shape:
         syncWakeLock();
         if (document.visibilityState === "visible") reconnectPeerNow();
       });
+      document.addEventListener("visibilitychange", tickQuestionClock);
       window.addEventListener("online", reconnectPeerNow);
     });
   </script>
